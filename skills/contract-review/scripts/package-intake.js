@@ -77,6 +77,8 @@ const officeText = (element,tag)=>Array.from(element?.getElementsByTagNameNS("*"
 const officeLF = value=>value.replace(/\r\n?/g,"\n");
 const officeCompact = value=>value.replace(/[\s\u2028]+/gu,"");
 const intakeFileName = value=>value.normalize("NFC");
+const intakeWordExtension = /\.docx?$/i;
+const intakeWordKey = value=>intakeFileName(value).replace(intakeWordExtension,part=>part.toLowerCase());
 
 const wordAttr = (element,key)=>element?.getAttributeNS(element.namespaceURI,key);
 const wordValue = (element,tag)=>wordAttr(officeChild(element,tag),"val");
@@ -205,6 +207,13 @@ async function readIntakeWord(archive) {
   return blocks;
 }
 
+async function readIntakeContract(buffer) {
+  if (isCompoundWordFile(buffer)) return {extension:".doc",blocks:readLegacyWord(buffer)};
+  requirePackage(buffer.byteLength>=4 && new DataView(buffer).getUint32(0,true)===0x04034b50,
+    "无法识别 Word 格式。请用 Word 或 WPS 打开并另存为同主文件名的 .docx。");
+  return {extension:".docx",blocks:await readIntakeWord(openOfficeArchive(buffer))};
+}
+
 async function readIntakeWorkbook(archive) {
   const workbook = await archive.xml("xl/workbook.xml");
   const sheets = officeChildren(officeChild(workbook,"sheets"),"sheet");
@@ -325,8 +334,140 @@ function intakeWordLocation(units,start,end) {
 
 const intakeRowsLabel = ids=>"标注集第 "+ids.map(id=>id.replace(/^row-/,"")).join("、")+" 行";
 
-function locateIntakeSections(contract,clauses,issues) {
-  const layout = intakeWordLayout(contract.blocks);
+function intakeLayoutCandidates(blocks) {
+  const candidates = new Map();
+  const labels = new Map();
+  const paragraphText = block=>block?.kind==="paragraph" ? block.text.trim() : "";
+  for (const [index,block] of blocks.entries()) {
+    if (block.kind!=="paragraph") continue;
+    const compact = officeCompact(block.text);
+    const title = /^\s*(?:[0-9０-９]{1,3}|[一二三四五六七八九十百]+)\s*[、.．][ \t\u3000\u00a0]{2,}(第[一二三四五六七八九十百零〇两0-9０-９]+条\S*[\s\S]*)$/u.exec(block.text);
+    if (title) {
+      const offset = block.text.length-title[1].length;
+      candidates.set(index,{kind:"split",block:index,text:block.text,parts:[block.text.slice(0,offset),title[1]]});
+    } else if (/^第[0-9０-９]{1,4}页(?:[，,]?共[0-9０-９]{1,4}页)?$/u.test(compact)) {
+      candidates.set(index,{kind:"skip",block:index,text:block.text});
+    } else if (/^\p{Script=Han}{2,18}银行$/u.test(compact) &&
+        /^Ch[a-z0-9]{1,6}\s+[a-z0-9]{2,16}\s+B(?:ank|ark|k)$/i.test(paragraphText(blocks[index+1]))) {
+      if (!labels.has(compact)) labels.set(compact,[]);
+      labels.get(compact).push(index);
+    }
+  }
+  for (const indexes of labels.values()) {
+    if (indexes.length<2) continue;
+    for (const index of indexes) for (const block of [index,index+1]) {
+      candidates.set(block,{kind:"skip",block,text:blocks[block].text});
+    }
+  }
+  return candidates;
+}
+
+function projectIntakeLayout(blocks,edits) {
+  const projected = [], origins = [];
+  for (const [index,block] of blocks.entries()) {
+    const edit = edits.get(index);
+    if (edit?.kind==="skip") continue;
+    const parts = edit ? edit.parts.map(text=>({...block,text})) : [block];
+    projected.push(...parts);
+    origins.push(...parts.map(()=>index));
+  }
+  return {layout:intakeWordLayout(projected),origins};
+}
+
+function intakeAdjustedLayout(blocks,approved=[]) {
+  requirePackage(Array.isArray(approved),"切片排版校正记录无效。");
+  if (!approved.length) return intakeWordLayout(blocks);
+  const candidates = intakeLayoutCandidates(blocks), edits = new Map();
+  for (const {kind,block,text} of approved) {
+    const edit = candidates.get(block);
+    requirePackage(edit?.kind===kind && officeCompact(edit.text)===officeCompact(text) && !edits.has(block),
+      "已确认的切片排版校正与随包 Word 不一致。");
+    edits.set(block,edit);
+  }
+  return projectIntakeLayout(blocks,edits).layout;
+}
+
+function intakeLayoutChangeLabel({kind,block,lastBlock=block}) {
+  const location = block===lastBlock ? String(block+1) : (block+1)+"–"+(lastBlock+1);
+  return (kind==="split" ? "标题另起一段" : "定位时略过页眉或页码")+" · Word 正文第 "+location+" 个内容块";
+}
+
+function intakeLayoutChecks(repairs) {
+  return repairs.flatMap(({name,changes})=>changes.map(change=>({
+    check:"已确认的切片排版校正",blocking:false,
+    message:[name,intakeLayoutChangeLabel(change),intakeRowsLabel(change.rowIds),change.text].join("\n")
+  })));
+}
+
+function suggestIntakeLayout(blocks,clauses,original) {
+  const candidates = intakeLayoutCandidates(blocks);
+  if (!candidates.size) return null;
+  const {layout,origins} = projectIntakeLayout(blocks,candidates);
+  const unitBlock = index=>layout.units[index]?.block;
+  const originalBlock = index=>origins[unitBlock(index)];
+  const usages = new Map();
+  function record(block,side,rowIds) {
+    if (!usages.has(block)) usages.set(block,{sides:new Set(),rows:new Set()});
+    const used = usages.get(block);
+    used.sides.add(side);
+    for (const id of rowIds) used.rows.add(id);
+  }
+  for (const [needle,{rowIds}] of clauses) {
+    const raw = findIntakeClause(original,needle);
+    if (raw.matches.length) continue;
+    const trial = findIntakeClause(layout,needle);
+    if (trial.matches.length!==1 || layout.text.indexOf(needle)!==layout.text.lastIndexOf(needle)) continue;
+    const [[start,end]] = trial.matches;
+    const first = originalBlock(start), last = originalBlock(end-1);
+    if (!raw.partial.length) {
+      for (const [block,edit] of candidates) {
+        if (edit.kind==="skip" && first<block && block<last) record(block,"inside",rowIds);
+      }
+    } else if (raw.partial.length===1 && original.text.indexOf(needle)===original.text.lastIndexOf(needle)) {
+      const [[from,to]] = raw.partial;
+      const rawBlock = offset=>original.units[original.offsets.findIndex(next=>next>offset)-1]?.block;
+      if (rawBlock(from)!==first || rawBlock(to-1)!==last) continue;
+      if (first===originalBlock(start-1) && unitBlock(start)!==unitBlock(start-1) &&
+          candidates.get(first)?.kind==="split") record(first,"after",rowIds);
+      if (last===originalBlock(end) && unitBlock(end-1)!==unitBlock(end) &&
+          candidates.get(last)?.kind==="split") record(last,"before",rowIds);
+    }
+  }
+  const edits = new Map(), approved = [], changes = [];
+  for (const [block,used] of usages) {
+    const edit = candidates.get(block);
+    if (edit.kind==="split" && used.sides.size!==2) continue;
+    edits.set(block,edit);
+    const {kind,text,parts} = edit;
+    const rowIds = [...used.rows].sort((a,b)=>Number(a.slice(4))-Number(b.slice(4)));
+    approved.push({kind,block,text});
+    changes.push({kind,block,lastBlock:block,text,parts,rowIds});
+  }
+  if (!edits.size) return null;
+  const adjusted = projectIntakeLayout(blocks,edits);
+  for (const needle of clauses.keys()) {
+    const raw = findIntakeClause(original,needle).matches;
+    const fixed = findIntakeClause(adjusted.layout,needle).matches;
+    if (fixed.length!==1 || raw.length>1) return null;
+    if (raw.length===1) {
+      const [[oldStart,oldEnd]] = raw, [[newStart,newEnd]] = fixed;
+      if (original.units[oldStart].block!==adjusted.origins[adjusted.layout.units[newStart].block] ||
+          original.units[oldEnd-1].block!==adjusted.origins[adjusted.layout.units[newEnd-1].block]) return null;
+    }
+  }
+  const grouped = [];
+  for (const change of changes.sort((a,b)=>a.block-b.block)) {
+    const last = grouped.at(-1);
+    if (last?.kind==="skip" && change.kind==="skip" && last.lastBlock+1===change.block &&
+        last.rowIds.join()===change.rowIds.join()) {
+      last.lastBlock = change.block;
+      last.text += "\n"+change.text;
+    } else grouped.push(change);
+  }
+  return {layout:adjusted.layout,approved,changes:grouped};
+}
+
+function locateIntakeSections(contract,clauses,issues,layout) {
   const {units,offsets} = layout;
   const spans = [];
   const describe = range=>intakeWordLocation(units,...range);
@@ -383,7 +524,7 @@ function locateIntakeSections(contract,clauses,issues) {
   return ids;
 }
 
-function locateIntakeContracts(contracts,rows) {
+function locateIntakeContracts(contracts,rows,allowLayoutAdjustment=false) {
   const clauses = new Map(contracts.map(contract=>[contract.id,new Map()]));
   for (const row of rows) {
     if (row.scope!=="slice") continue;
@@ -395,8 +536,26 @@ function locateIntakeContracts(contracts,rows) {
     texts.add(text);
     rowIds.push(row.id);
   }
-  const issues = [];
-  const sections = new Map(contracts.map(contract=>[contract.id,locateIntakeSections(contract,clauses.get(contract.id),issues)]));
+  const issues = [], repairs = [];
+  const sections = new Map(contracts.map(contract=>{
+    const expected = clauses.get(contract.id), original = intakeWordLayout(contract.blocks);
+    const problems = [];
+    const ids = locateIntakeSections(contract,expected,problems,original);
+    if (problems.length && allowLayoutAdjustment) {
+      const proposed = suggestIntakeLayout(contract.blocks,expected,original);
+      if (proposed) {
+        const retry = [];
+        const adjusted = locateIntakeSections(contract,expected,retry,proposed.layout);
+        if (!retry.length) {
+          contract.intake_layout = proposed.approved;
+          repairs.push({name:contract.name,changes:proposed.changes});
+          return [contract.id,adjusted];
+        }
+      }
+    }
+    issues.push(...problems);
+    return [contract.id,ids];
+  }));
   requirePackage(!issues.length,"条款切片核对发现 "+issues.length+" 处问题。\n"+issues.join("\n"));
   for (const contract of contracts) {
     for (const block of contract.blocks) delete block.table_rows;
@@ -404,6 +563,7 @@ function locateIntakeContracts(contracts,rows) {
   for (const row of rows) {
     if (row.scope==="slice") row.section_id = sections.get(row.contract_id).get(row.fields["条款原文"]);
   }
+  return repairs;
 }
 
 function alignIntakeVersions(left,right) {
@@ -500,7 +660,7 @@ function detectIntakeVersionPairs(contracts,rows) {
   for (const contract of contracts) {
     const [stance] = stances.get(contract.id);
     if (stances.get(contract.id).size!==1) continue;
-    const stem = contract.name.normalize("NFC").replace(/\.docx$/i,"");
+    const stem = contract.name.normalize("NFC").replace(intakeWordExtension,"");
     const suffix = stance.normalize("NFC").replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"(?:版|立场版)?";
     const base = stem.replace(new RegExp("(?:[ _·－—-]+"+suffix+"|[（(【]"+suffix+"[）)】])$","u"),"").trim();
     if (!base || base===stem) continue;
@@ -515,9 +675,9 @@ function detectIntakeVersionPairs(contracts,rows) {
   });
 }
 
-async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings) {
-  requirePackage(wordFiles.length && wordFiles.every(file=>/\.docx$/i.test(file.name)) &&
-    excelFiles.length && excelFiles.every(file=>/\.xlsx$/i.test(file.name)),"请选择用于 AI 标注的合同 .docx 和标注集 .xlsx。");
+async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confirmConversions,confirmLayout) {
+  requirePackage(wordFiles.length && wordFiles.every(file=>intakeWordExtension.test(file.name)) &&
+    excelFiles.length && excelFiles.every(file=>/\.xlsx$/i.test(file.name)),"请选择用于 AI 标注的合同 .doc 或 .docx，以及标注集 .xlsx。");
   requirePackage(excelFiles.length===1,"请上传一份统一标注集。");
   requirePackage([...wordFiles,...excelFiles].reduce((sum,file)=>sum+file.size,0)<packageLimit,"所选文件合计超出 200 MiB。");
   const contents = new Map(), sources = [];
@@ -525,12 +685,15 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings) {
   async function ingest(file,purpose,read) {
     try {
       const buffer = await file.arrayBuffer();
-      const value = await read(openOfficeArchive(buffer));
-      const entry = "sources/"+(sources.length+1)+file.name.slice(-5).toLowerCase();
+      const value = await read(buffer);
+      const extension = value.extension ?? ".xlsx";
+      const name = value.extension ? file.name.replace(intakeWordExtension,part=>
+        part.toLowerCase()===extension ? part : extension) : file.name;
+      const entry = "sources/"+(sources.length+1)+extension;
       const sha256 = await hexHash(buffer);
-      sources.push({entry,name:file.name,purpose,sha256});
+      sources.push({entry,name,purpose,sha256});
       contents.set(entry,new Uint8Array(buffer));
-      return {value,sha256};
+      return {value,sha256,name};
     } catch (error) {
       throw new Error(file.name+"："+error.message);
     }
@@ -538,7 +701,8 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings) {
 
   const rows = [], annotationSources = [];
   for (const [index,file] of excelFiles.entries()) {
-    const {value:{rows:records,sheet,columns}} = await ingest(file,"AI 初标标注集",readIntakeWorkbook);
+    const {value:{rows:records,sheet,columns}} = await ingest(file,"AI 初标标注集",
+      buffer=>readIntakeWorkbook(openOfficeArchive(buffer)));
     annotationSources.push({name:file.name,sheet,columns});
     for (const row of records) {
       if (excelFiles.length>1) row.id += "-表"+(index+1);
@@ -546,19 +710,25 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings) {
     }
   }
   for (const file of wordFiles) {
-    const key = intakeFileName(file.name);
-    requirePackage(!contracts.has(key),"合同文件名重复："+file.name);
-    const {value:blocks,sha256} = await ingest(file,"用于 AI 标注的合同 Word",readIntakeWord);
-    contracts.set(key,{id:"C"+(contracts.size+1),name:null,filename:file.name,blocks,source_sha256:sha256});
+    const {value:{blocks},sha256,name} = await ingest(file,"用于 AI 标注的合同 Word",readIntakeContract);
+    const key = intakeWordKey(name);
+    requirePackage(!contracts.has(key),"合同文件名重复："+name);
+    contracts.set(key,{id:"C"+(contracts.size+1),name:null,filename:name,blocks,source_sha256:sha256});
   }
   const [fileKey,categoryKey,clauseKey,riskKey,stanceKey,relevantKey,triggerKey,levelKey,logicKey,,,,evidenceKey] = packageFieldNames;
+  const expectedNames = new Set(rows.map(row=>intakeWordKey(row.fields[fileKey])));
+  const conversions = new Map();
   for (const row of rows) {
     const f = row.fields;
     const where = "标注集第 "+row.id.slice(4)+" 行";
-    const contract = contracts.get(intakeFileName(f[fileKey]));
+    const key = intakeWordKey(f[fileKey]);
+    const converted = key.endsWith(".doc") ? key+"x" : "";
+    const exact = contracts.get(key);
+    const contract = exact ?? (!expectedNames.has(converted) ? contracts.get(converted) : null);
     requirePackage(contract,where+"需要合同「"+f[fileKey]+"」。请上传 AI 标注实际使用的同名 Word。");
     requirePackage(!contract.name || contract.name===f[fileKey],where+"的合同附件名称写法与其他行不一致。");
     contract.name = f[fileKey];
+    if (!exact) conversions.set(contract.id,{name:contract.name,filename:contract.filename});
     requirePackage([relevantKey,triggerKey].every(key=>["是","否"].includes(f[key])),where+"的相关性和触发判断须填「是」或「否」。");
     row.contract_id = contract.id;
     row.rule_id = "";
@@ -585,14 +755,17 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings) {
   }
   for (const contract of contracts.values()) {
     contract.name ||= contract.filename;
+    if (contract.name!==contract.filename) contract.source_name = contract.filename;
     delete contract.filename;
   }
-  locateIntakeContracts([...contracts.values()],rows);
+  const repairs = locateIntakeContracts([...contracts.values()],rows,Boolean(confirmLayout));
+  if (conversions.size && !await confirmConversions([...conversions.values()])) return null;
+  if (repairs.length && !await confirmLayout(repairs)) return null;
   const first = contracts.values().next().value;
-  const title = first.name.replace(/\.docx$/i,"")+(contracts.size>1?" 等 "+contracts.size+" 份合同":"");
+  const title = first.name.replace(intakeWordExtension,"")+(contracts.size>1?" 等 "+contracts.size+" 份合同":"");
   const project = {
     title,stage:"student",fields:[...packageFieldNames],contracts:[...contracts.values()],rules:[...rules.values()],rows,
-    checks:[{check:"建包来源",message:"规则字段取自上传的 Excel。未提供独立规则库或覆盖清单，漏标需对照合同和正式规则另行核查。",blocking:false}]
+    checks:[{check:"建包来源",message:"规则字段取自上传的 Excel。未提供独立规则库或覆盖清单，漏标需对照合同和正式规则另行核查。",blocking:false},...intakeLayoutChecks(repairs)]
   };
   const pairs = detectIntakeVersionPairs(project.contracts,rows);
   if (pairs.length) project.version_pairs = pairs;

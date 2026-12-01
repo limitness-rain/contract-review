@@ -229,6 +229,12 @@ function replayPackage(baseline,events) {
   requirePackage(new Set(project.contracts.map(contract=>contract.id)).size===project.contracts.length &&
     project.contracts.every(contract=>new Set(contract.sections.map(section=>section.id)).size===contract.sections.length
       && (contract.context_blocks == null || Array.isArray(contract.context_blocks))),"合同或切片存在重复 ID 或无效上下文。");
+  requirePackage(project.contracts.every(contract=>contract.intake_layout==null ||
+    (Array.isArray(contract.intake_layout) && Array.isArray(contract.blocks) &&
+      new Set(contract.intake_layout.map(edit=>edit?.block)).size===contract.intake_layout.length &&
+      contract.intake_layout.every(edit=>edit && ["split","skip"].includes(edit.kind) &&
+        Number.isInteger(edit.block) && edit.block>=0 && edit.block<contract.blocks.length &&
+        typeof edit.text==="string" && edit.text===contract.blocks[edit.block]?.text))),"切片排版校正记录无效。");
   requirePackage(project.rules.every(rule=>rule && ["id","name","stance","level","logic"].every(key=>typeof rule[key]==="string"))
     && new Set(project.rules.map(rule=>rule.id)).size===project.rules.length,"正式规则结构不完整或 ID 重复。");
   const isFieldMap = fields=>fields && typeof fields==="object" && !Array.isArray(fields)

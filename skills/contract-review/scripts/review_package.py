@@ -236,7 +236,7 @@ def seed(project_path, output, sources=(), labels=None, family=None):
                  migrated=project_path.suffix.lower() == ".html")
 
 
-def seed_project(project, contracts, rules, output, files, family=None, source="", migrated=False):
+def seed_project(project, contracts, rules, output, files, family=None, source="", migrated=False, source_extensions=None):
     project.setdefault("fields", list(review.FIELDS))
     project.setdefault("checks", list(project.get("semantic_checks", [])) + review.validate(project, contracts, rules))
     if tuple(project["fields"]) != review.FIELDS:
@@ -247,10 +247,11 @@ def seed_project(project, contracts, rules, output, files, family=None, source="
     source_meta = []
     contents = {}
     for purpose, path, original_name in files:
-        if not re.fullmatch(r"\.[a-z0-9]+", path.suffix.lower()):
+        extension = (source_extensions or {}).get(path, path.suffix).lower()
+        if not re.fullmatch(r"\.[a-z0-9]+", extension):
             raise ValueError(f"源文件扩展名无效：{path.name}")
         data = path.read_bytes()
-        member = f"sources/{len(source_meta)+1}{path.suffix.lower()}"
+        member = f"sources/{len(source_meta)+1}{extension}"
         contents[member] = data
         source_meta.append({"entry": member, "name": original_name, "purpose": purpose, "sha256": digest(data)})
     if source_meta:

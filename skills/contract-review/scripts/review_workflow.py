@@ -247,7 +247,18 @@ def contract_paths(checks, contract_type):
             raise ValueError(f"{name} 未确认属于「{contract_type}」：{item.get('reason', '缺少类型核验依据')}。本批未生成初始 ZIP")
         if package.digest(path.read_bytes()) != item["sha256"]:
             raise ValueError(f"{name} 的文件内容与类型核验时不同")
-        contract = sources.docx_contract(path, f"C{i}", name)
+        extension = word_extension(path)
+        try:
+            if extension == ".doc":
+                contract = {"id":f"C{i}", "name":name, "source_sha256":item["sha256"],
+                            "blocks":run_intake({"legacy_word_path":str(path)})}
+            else:
+                contract = sources.docx_contract(path, f"C{i}", name)
+        except MATERIAL_ERRORS as error:
+            raise ValueError(f"{name}：{error}") from error
+        source_name = str(Path(name).with_suffix(extension))
+        if source_name != name:
+            contract["source_name"] = source_name
         if not contract["blocks"]:
             raise ValueError(f"{name} 缺少可定位的正文")
         results.append((contract, path, item))
@@ -311,7 +322,7 @@ def annotation_rows(paths, contracts, rule_keys, *, derive_rules=False):
 
 
 def local_files(inputs):
-    extensions = {".docx", ".xlsx"}
+    extensions = {".doc", ".docx", ".xlsx"}
     files = {}
     for source in inputs:
         path = source.resolve(strict=True)
@@ -323,10 +334,21 @@ def local_files(inputs):
         elif path.is_file() and path.suffix.lower() in extensions and not path.name.startswith("~$"):
             candidates = (path,)
         else:
-            raise ValueError(f"请提供文件夹、合同 DOCX 或标注集 XLSX：{source}")
+            raise ValueError(f"请提供文件夹、合同 DOC／DOCX 或标注集 XLSX：{source}")
         for candidate in candidates:
             files[candidate] = None
     return list(files)
+
+
+def word_extension(path):
+    with path.open("rb") as stream:
+        if stream.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            return ".doc"
+    return path.suffix.lower()
+
+
+def word_key(name):
+    return normalize("NFC", str(Path(name).with_suffix(Path(name).suffix.lower())))
 
 
 def index_local_inputs(args):
@@ -334,12 +356,12 @@ def index_local_inputs(args):
     docs = defaultdict(list)
     workbooks = {}
     for path in files:
-        if path.suffix.lower() == ".docx":
-            docs[normalize("NFC", path.name)].append(path)
+        if path.suffix.lower() in {".doc", ".docx"}:
+            docs[word_key(path.with_suffix(word_extension(path)).name)].append(path)
         else:
             workbooks.setdefault(file_hash(path), path)
     if not docs or not workbooks:
-        raise ValueError("本地材料须包含实际用于标注的合同 DOCX 和标注集 XLSX。")
+        raise ValueError("本地材料须包含实际用于标注的合同 DOC／DOCX 和标注集 XLSX。")
     names = {}
     for path in workbooks.values():
         found = False
@@ -348,17 +370,26 @@ def index_local_inputs(args):
             name = fields[review.CONTRACT]
             if not name.strip():
                 raise ValueError(f"{path.name} {rid} 的合同附件名称为空。")
-            key = normalize("NFC", name)
+            key = word_key(name)
             if names.setdefault(key, name) != name:
                 raise ValueError(f"{path.name} {rid} 的合同附件名称与其他行写法不一致：{name}")
         if not found:
             raise ValueError(f"{path.name} 没有可复核的标注记录。")
-    missing = [name for key, name in names.items() if key not in docs]
+    alternatives = {key:key+"x" for key in names if key.endswith(".doc") and key not in docs
+                    and key+"x" in docs and key+"x" not in names}
+    missing = [name for key, name in names.items() if key not in docs and key not in alternatives]
     if missing:
         raise ValueError("缺少标注集引用的合同 Word：" + "、".join(missing))
+    if alternatives and not args.confirm_converted:
+        pairs = "；".join(f"{names[key]} → {', '.join(p.name for p in docs[alternate])}"
+                          for key, alternate in alternatives.items())
+        raise ValueError("发现同主文件名的转存候选，请先核对版本并征得用户确认：" + pairs)
     contracts = []
+    used_keys = set()
     for key, name in names.items():
-        paths = docs[key]
+        actual = alternatives.get(key, key)
+        paths = docs[actual]
+        used_keys.add(actual)
         hashes = {file_hash(path) for path in paths}
         if len(hashes) != 1:
             raise ValueError(f"有同名异版的合同，请指定实际用于标注的一份：{name}\n" + "\n".join(map(str, paths)))
@@ -368,7 +399,7 @@ def index_local_inputs(args):
                            "annotations":[{"path":str(path), "sha256":checksum}
                                           for checksum, path in workbooks.items()],
                            "unreferenced_contracts":[str(path) for key, paths in docs.items()
-                                                     if key not in names for path in paths]})
+                                                     if key not in used_keys for path in paths]})
     print(args.out.resolve())
 
 
@@ -445,7 +476,22 @@ def prepare(args):
     if args.paired and any(contract["id"] not in annotated for contract in contracts.values()):
         raise ValueError("双版本同时复核要求两份合同都已有标注")
     project = run_intake({"fields":review.FIELDS, "contracts":list(contracts.values()),
-                          "rows":rows, "paired":args.paired})
+                          "rows":rows, "paired":args.paired, "diagnose_layout":True})
+    repairs = project.pop("layout_repairs")
+    layout_checks = project.pop("layout_checks")
+    plan = {"contract_type":args.type,
+            "contracts":[{"name":contract["name"],"sha256":item["sha256"]} for contract, _, item in checks],
+            "annotations":[{"name":path.name,"sha256":file_hash(path)} for path in args.annotations],
+            "repairs":repairs}
+    if args.layout_preview:
+        write_report(args.layout_preview, plan)
+        print(args.layout_preview.resolve())
+        return
+    if args.approved_layout:
+        if review.read_data(args.approved_layout) != plan:
+            raise ValueError("当前材料或校正项与已确认预览不一致，请重新诊断并确认。")
+    elif repairs:
+        raise ValueError("切片排版存在可校正项。请用 --layout-preview 生成核对清单，取得用户同意后再用 --approved-layout 建包。")
     project.pop("paired")
     title = args.type + (" · 双版本复核" if args.paired else "")
     project.update(title=title, contract_type=args.type, stage="student", rules=list(rules.values()),
@@ -460,14 +506,18 @@ def prepare(args):
     if args.coverage:
         coverage = review.read_data(args.coverage)
         project.update(paths=coverage["paths"], applicability=coverage.get("applicability", {}))
-    documents = [("实际用于标注的合同", path, contract["name"]) for contract, path, _ in checks]
+    if layout_checks:
+        project.setdefault("semantic_checks", []).extend(layout_checks)
+    documents = [("实际用于标注的合同", path, contract.get("source_name", contract["name"]))
+                 for contract, path, _ in checks]
     supporting = [("原标注集", path, path.name) for path in args.annotations] + [
         ("正式规则", path, path.name) for path in args.rules or []]
     if args.coverage:
         supporting.append(("规则覆盖清单", args.coverage, args.coverage.name))
     package.seed_project(project, review.index_records(project["contracts"], "合同"),
                          review.index_records(project["rules"], "正式规则"), args.zip, documents+supporting,
-                         source="、".join(path.name for path in args.annotations))
+                         source="、".join(path.name for path in args.annotations),
+                         source_extensions={path:Path(name).suffix for _, path, name in documents})
     print(tool)
     print(args.zip.resolve())
 
@@ -505,19 +555,22 @@ def check_embedded_sources(zip_path, incoming, rows, add):
     entries = []
     with ZipFile(zip_path) as archive, TemporaryDirectory() as temporary:
         for contract in project["contracts"]:
-            source = by_identity.get((contract.get("source_sha256"), contract["name"]))
-            if not source or not source["entry"].lower().endswith(".docx"):
+            source = by_identity.get((contract.get("source_sha256"), contract.get("source_name", contract["name"])))
+            extension = Path(source["entry"]).suffix.lower() if source else ""
+            if extension not in {".doc", ".docx"}:
                 add(review.CONTRACT, "终版 ZIP 未携带文件名和哈希均与标注版本相符的 Word。",
                     contract=contract["name"], blocking=True)
                 continue
-            destination = Path(temporary) / "合同.docx"
+            destination = Path(temporary) / ("合同" + extension)
             destination.write_bytes(archive.read(source["entry"]))
             fields = [(row["id"], field, row["fields"].get(field, ""))
                       for row in by_contract[contract["id"]] for field in (review.CLAUSE, review.ASSOCIATED)]
             fields = [item for item in fields if item[2].strip()]
             if fields:
                 clauses = list(dict.fromkeys(clause for _, _, clause in fields))
-                checks.append({"blocks":sources.docx_contract(destination)["blocks"], "clauses":clauses})
+                blocks = (run_intake({"legacy_word_path":str(destination)}) if extension == ".doc"
+                          else sources.docx_contract(destination)["blocks"])
+                checks.append({"blocks":blocks, "clauses":clauses, "intake_layout":contract.get("intake_layout")})
                 entries.append(fields)
         if checks:
             results = run_intake({"check_clauses":True, "contracts":checks})
@@ -701,6 +754,7 @@ def main():
     local.add_argument("inputs", type=Path, nargs="+", metavar="文件或文件夹")
     local.add_argument("--type", required=True)
     local.add_argument("--out", type=Path, required=True)
+    local.add_argument("--confirm-converted", action="store_true", help="用户已确认使用同主文件名的 DOCX 转存件")
     create = commands.add_parser("prepare", help="以已核验合同和标注生成初始 ZIP")
     create.add_argument("--type", required=True)
     create.add_argument("--type-check", type=Path, required=True)
@@ -712,6 +766,9 @@ def main():
     create.add_argument("--coverage", type=Path)
     create.add_argument("--paired", action="store_true")
     create.add_argument("--zip", type=Path, required=True)
+    layout = create.add_mutually_exclusive_group()
+    layout.add_argument("--layout-preview", type=Path, help="生成排版校正清单，保留本次建包输出位置")
+    layout.add_argument("--approved-layout", type=Path, help="按用户已确认的排版校正清单生成初始 ZIP")
     receive_package = commands.add_parser("receive", help="核验 ZIP 阶段并返回固定工具路径，律师终版另导出 Excel 和预检")
     receive_package.add_argument("--zip", type=Path, required=True)
     receive_package.add_argument("--out", type=Path, help="律师终版 Excel 和预检报告的输出目录")
