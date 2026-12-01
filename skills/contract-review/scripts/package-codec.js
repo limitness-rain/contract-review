@@ -46,11 +46,34 @@ function packageUntriggeredCard(fields) {
 
 function packageCardBlankFields(type) {
   const explanation = ["风险说明","修订建议"];
+  const missing = ["条款类型","条款原文","风险判断关键证据"];
   if (type==="related-clear") return explanation;
-  if (type==="no-clause") return ["条款类型","风险判断关键证据"];
-  if (type==="missing-clear") return ["条款类型","风险判断关键证据",...explanation];
+  if (type==="no-clause") return missing;
+  if (type==="missing-clear") return [...missing,...explanation];
   if (type==="unrelated") return ["风险判断关键证据","关联条款类型","关联条款属性","关联条款原文",...explanation];
   return [];
+}
+function cleanInitialPackageFields(rows) {
+  const summary = new Map();
+  for (const row of rows) {
+    const fields = row.fields;
+    // An unused category or evidence value must not conceal an otherwise clear absence record.
+    const missing = !fields["条款原文"].trim() && fields["条款与规则是否相关"]==="否";
+    const trigger = fields["是否触发该风险"];
+    const type = missing && trigger==="是" ? "no-clause" :
+      missing && trigger==="否" ? "missing-clear" : packageCardType(fields);
+    row.original_fields = {...fields};
+    const blanks = packageCardBlankFields(type).filter(field=>fields[field]!=="");
+    if (!blanks.length) continue;
+    if (!summary.has(type)) summary.set(type,{type,rows:0,fields:{}});
+    const entry = summary.get(type);
+    entry.rows++;
+    for (const field of blanks) {
+      fields[field] = "";
+      entry.fields[field] = (entry.fields[field] || 0)+1;
+    }
+  }
+  return [...summary.values()];
 }
 function packageIsFullMissing(row) {
   return row.scope==="full_missing" || (row.scope!=="slice" &&
@@ -241,6 +264,11 @@ function replayPackage(baseline,events) {
     && Object.values(fields).every(value=>typeof value==="string");
   requirePackage(project.rows.every(row=>isFieldMap(row.fields) && ["original_fields","submitted_fields"].every(key=>row[key]==null || isFieldMap(row[key]))
     && packageRoles.every(role=>row[role+"_view"]==null || isFieldMap(row[role+"_view"].fields))),"标注字段或角色快照的结构无效。");
+  requirePackage(project.initial_blank_cleanup==null || (Array.isArray(project.initial_blank_cleanup) &&
+    project.initial_blank_cleanup.every(item=>item && Number.isInteger(item.rows) && item.rows>0 &&
+      item.fields && Object.keys(item.fields).length>0 && Object.entries(item.fields).every(([field,count])=>
+        packageCardBlankFields(item.type).includes(field) && Number.isInteger(count) && count>0 && count<=item.rows))),
+    "建包字段清理记录无效。");
   for (const key of ["review_questions","lawyer_suggestions","paths","checks","risk_changes"]) {
     requirePackage(project[key]==null || Array.isArray(project[key]),"复核 JSON 的 "+key+" 应为数组。");
   }

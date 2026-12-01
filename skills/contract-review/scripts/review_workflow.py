@@ -310,8 +310,10 @@ def annotation_rows(paths, contracts, rule_keys, *, derive_rules=False):
         if not rule and not derive_rules:
             raise ValueError(f"{where} 无法唯一对应正式规则：{key[0]}／{key[1]}")
         scope = "slice" if fields[review.CLAUSE].strip() else "full_missing"
-        if scope == "full_missing" and (fields[review.REL] != "否" or fields[review.CLAUSE_TYPE]
-                or (fields[review.EVIDENCE].strip() and not review.no_attention(fields))):
+        invalid_missing = (fields[review.REL] != "否" or
+                           (fields[review.HIT] not in {"是", "否"} and
+                            (fields[review.CLAUSE_TYPE] or fields[review.EVIDENCE].strip())))
+        if scope == "full_missing" and invalid_missing:
             raise ValueError(f"{where} 不能作为无主条款的合同级记录")
         rows.append({"id":rid, "contract_id":contract["id"], "rule_id":rule["id"] if rule else "",
                      "fields":fields, "scope":scope})

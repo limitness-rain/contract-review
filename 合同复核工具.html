@@ -277,11 +277,34 @@ function packageUntriggeredCard(fields) {
 
 function packageCardBlankFields(type) {
   const explanation = ["风险说明","修订建议"];
+  const missing = ["条款类型","条款原文","风险判断关键证据"];
   if (type==="related-clear") return explanation;
-  if (type==="no-clause") return ["条款类型","风险判断关键证据"];
-  if (type==="missing-clear") return ["条款类型","风险判断关键证据",...explanation];
+  if (type==="no-clause") return missing;
+  if (type==="missing-clear") return [...missing,...explanation];
   if (type==="unrelated") return ["风险判断关键证据","关联条款类型","关联条款属性","关联条款原文",...explanation];
   return [];
+}
+function cleanInitialPackageFields(rows) {
+  const summary = new Map();
+  for (const row of rows) {
+    const fields = row.fields;
+    // An unused category or evidence value must not conceal an otherwise clear absence record.
+    const missing = !fields["条款原文"].trim() && fields["条款与规则是否相关"]==="否";
+    const trigger = fields["是否触发该风险"];
+    const type = missing && trigger==="是" ? "no-clause" :
+      missing && trigger==="否" ? "missing-clear" : packageCardType(fields);
+    row.original_fields = {...fields};
+    const blanks = packageCardBlankFields(type).filter(field=>fields[field]!=="");
+    if (!blanks.length) continue;
+    if (!summary.has(type)) summary.set(type,{type,rows:0,fields:{}});
+    const entry = summary.get(type);
+    entry.rows++;
+    for (const field of blanks) {
+      fields[field] = "";
+      entry.fields[field] = (entry.fields[field] || 0)+1;
+    }
+  }
+  return [...summary.values()];
 }
 function packageIsFullMissing(row) {
   return row.scope==="full_missing" || (row.scope!=="slice" &&
@@ -472,6 +495,11 @@ function replayPackage(baseline,events) {
     && Object.values(fields).every(value=>typeof value==="string");
   requirePackage(project.rows.every(row=>isFieldMap(row.fields) && ["original_fields","submitted_fields"].every(key=>row[key]==null || isFieldMap(row[key]))
     && packageRoles.every(role=>row[role+"_view"]==null || isFieldMap(row[role+"_view"].fields))),"标注字段或角色快照的结构无效。");
+  requirePackage(project.initial_blank_cleanup==null || (Array.isArray(project.initial_blank_cleanup) &&
+    project.initial_blank_cleanup.every(item=>item && Number.isInteger(item.rows) && item.rows>0 &&
+      item.fields && Object.keys(item.fields).length>0 && Object.entries(item.fields).every(([field,count])=>
+        packageCardBlankFields(item.type).includes(field) && Number.isInteger(count) && count>0 && count<=item.rows))),
+    "建包字段清理记录无效。");
   for (const key of ["review_questions","lawyer_suggestions","paths","checks","risk_changes"]) {
     requirePackage(project[key]==null || Array.isArray(project[key]),"复核 JSON 的 "+key+" 应为数组。");
   }
@@ -1555,6 +1583,7 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confi
     contracts.set(key,{id:"C"+(contracts.size+1),name:null,filename:name,blocks,source_sha256:sha256});
   }
   const [fileKey,categoryKey,clauseKey,riskKey,stanceKey,relevantKey,triggerKey,levelKey,logicKey,,,,evidenceKey] = packageFieldNames;
+  const initialBlankCleanup = cleanInitialPackageFields(rows);
   const expectedNames = new Set(rows.map(row=>intakeWordKey(row.fields[fileKey])));
   const conversions = new Map();
   for (const row of rows) {
@@ -1582,7 +1611,6 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confi
       }
       row.rule_id = rule.id;
     }
-    row.original_fields = {...f};
     if (f[clauseKey].trim()) {
       row.scope = "slice";
     } else {
@@ -1604,6 +1632,7 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confi
   const title = first.name.replace(intakeWordExtension,"")+(contracts.size>1?" 等 "+contracts.size+" 份合同":"");
   const project = {
     title,stage:"student",fields:[...packageFieldNames],contracts:[...contracts.values()],rules:[...rules.values()],rows,
+    initial_blank_cleanup:initialBlankCleanup,
     checks:[{check:"建包来源",message:"规则字段取自上传的 Excel。未提供独立规则库或覆盖清单，漏标需对照合同和正式规则另行核查。",blocking:false},...intakeLayoutChecks(repairs)]
   };
   const pairs = detectIntakeVersionPairs(project.contracts,rows);
@@ -2067,8 +2096,11 @@ function fixedPackageBindingFields(row) {
   if (packageSharedRows.has(row.id) || packageHasReplacementBinding(row)) return packageBoundFields;
   return packagePairByContract.has(row.contract_id) ? packageSourceFields : [];
 }
+function packageReviewOriginFields(row,initial) {
+  return (packageSession?.baseline.initial_blank_cleanup ? initial?.fields : null) ?? row.original_fields;
+}
 function originalPackageVersion(row,initial) {
-  const fields = row.original_fields ?? initial?.original_fields ?? initial?.fields;
+  const fields = packageReviewOriginFields(row,initial) ?? initial?.original_fields ?? initial?.fields;
   return fields && Object.keys(fields).length ? {...(initial || row),fields} : null;
 }
 function lawyerPackageOverride(row) {
@@ -2369,6 +2401,20 @@ function showPackageDiscussion() {
   appendDiscussion(dialog,model.stage==="lawyer");
 }
 function appendPackageLog(dialog) {
+  const cleanup = packageSession.baseline.initial_blank_cleanup;
+  if (cleanup?.length) {
+    const totalRows = cleanup.reduce((total,item)=>total+item.rows,0);
+    const totalFields = cleanup.reduce((total,item)=>total+Object.values(item.fields).reduce((sum,n)=>sum+n,0),0);
+    const summary = node("details",null,"package-history");
+    summary.append(node("summary","建包自动清空留空字段 · "+totalRows+" 条卡片 · "+totalFields+" 个单元格"));
+    const list = node("ul");
+    for (const {type,rows,fields} of cleanup) {
+      const counts = Object.entries(fields).map(([field,count])=>field+" "+count+" 格").join("、");
+      list.append(node("li",packageCardLabels.get(type)+"（"+rows+" 条） · "+counts));
+    }
+    summary.append(list);
+    dialog.append(summary);
+  }
   const log = node("details",null,"package-history");
   log.append(node("summary","按人员和轮次查看操作（"+packageSession.events.length+"）"));
   for (const event of [...packageSession.events].reverse()) {
@@ -3637,6 +3683,11 @@ function packageWorkbookIssues(project) {
       issues.push(item);
       continue;
     }
+    if (project.initial_blank_cleanup) {
+      for (const field of packageCardBlankFields(type)) {
+        if (fields[field]!=="") add(field,"按此卡片类型此字段应留空。",{editField:field});
+      }
+    }
     const [file,category,clause,risk,stance,relevant,trigger,level,logic,relatedType,attribute,related,evidence] =
       packageFieldNames.map(field=>normalize(fields[field]));
     if (!contract) add("合同附件名称","这条标注尚未绑定到包内的合同。",{
@@ -3916,7 +3967,8 @@ const hasLawyerOpinion = row => typeof row.lawyer?.note === "string" && !!row.la
 const isReviewed = row => model.stage === "student" ? !!row.student?.reviewed :
   !!row.lawyer?.reviewed && (packageMode || model.stage === "final" || hasLawyerOpinion(row));
 const removedRisk = row => get(row,riskField)==="否" && (packageMode ? packageRowRemoved(row) : requiresRiskReview(row));
-const originalValue = (row, field) => asText(row.original_fields?.[field]);
+const originalValue = (row, field) => asText((packageMode ?
+  packageReviewOriginFields(row,packageSession?.reviewHistory.initial.get(row.id)) : row.original_fields)?.[field]);
 const byId = id => document.getElementById(id);
 
 function node(tag, label, className) {

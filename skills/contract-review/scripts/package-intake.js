@@ -716,6 +716,7 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confi
     contracts.set(key,{id:"C"+(contracts.size+1),name:null,filename:name,blocks,source_sha256:sha256});
   }
   const [fileKey,categoryKey,clauseKey,riskKey,stanceKey,relevantKey,triggerKey,levelKey,logicKey,,,,evidenceKey] = packageFieldNames;
+  const initialBlankCleanup = cleanInitialPackageFields(rows);
   const expectedNames = new Set(rows.map(row=>intakeWordKey(row.fields[fileKey])));
   const conversions = new Map();
   for (const row of rows) {
@@ -743,7 +744,6 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confi
       }
       row.rule_id = rule.id;
     }
-    row.original_fields = {...f};
     if (f[clauseKey].trim()) {
       row.scope = "slice";
     } else {
@@ -765,6 +765,7 @@ async function generateInitialPackage(wordFiles,excelFiles,confirmWarnings,confi
   const title = first.name.replace(intakeWordExtension,"")+(contracts.size>1?" 等 "+contracts.size+" 份合同":"");
   const project = {
     title,stage:"student",fields:[...packageFieldNames],contracts:[...contracts.values()],rules:[...rules.values()],rows,
+    initial_blank_cleanup:initialBlankCleanup,
     checks:[{check:"建包来源",message:"规则字段取自上传的 Excel。未提供独立规则库或覆盖清单，漏标需对照合同和正式规则另行核查。",blocking:false},...intakeLayoutChecks(repairs)]
   };
   const pairs = detectIntakeVersionPairs(project.contracts,rows);

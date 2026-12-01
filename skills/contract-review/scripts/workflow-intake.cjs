@@ -23,6 +23,7 @@ try {
       });
     }));
   ` : `
+    if (input.diagnose_layout) input.initial_blank_cleanup = cleanInitialPackageFields(input.rows);
     const repairs = locateIntakeContracts(input.contracts,input.rows,input.diagnose_layout);
     if (input.diagnose_layout) {
       delete input.diagnose_layout;

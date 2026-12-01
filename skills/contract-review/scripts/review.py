@@ -226,12 +226,13 @@ def requires_card_review(row):
 
 def card_blank_fields(card):
     explanation = (EXPLAIN, FIX)
+    missing = (CLAUSE_TYPE, CLAUSE, EVIDENCE)
     if card == "related-clear":
         return explanation
     if card == "no-clause":
-        return (EVIDENCE,)
+        return missing
     if card == "missing-clear":
-        return (EVIDENCE, *explanation)
+        return (*missing, *explanation)
     if card == "unrelated":
         return (EVIDENCE, ATYPE, ATTR, ASSOCIATED, *explanation)
     return ()
@@ -363,7 +364,10 @@ def validate(project, contracts, rules, final=False, *, review_card_types=False)
                                     or card in {"no-clause", "missing-clear"}):
             scope = "full_missing"
         for field in card_blank_fields(card):
-            if f[field].strip() and not (field == EVIDENCE and card == "no-clause"):
+            if project.get("initial_blank_cleanup") is not None:
+                if f[field] != "":
+                    add(row_id, FORMAT, "按当前卡片类型该字段应留空", field=field)
+            elif f[field].strip() and not (field == EVIDENCE and card == "no-clause"):
                 add(row_id, FORMAT, "按当前卡片类型该字段应留空，原始值保留供核对", False, field=field)
         if scope == "full_missing":
             if clause or (evidence.strip() and not no_attention(f)) or f[REL] != "否" or row.get("section_id"):
