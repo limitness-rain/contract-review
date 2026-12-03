@@ -65,6 +65,7 @@ body:has(.package-start) { min-height:100vh; background:radial-gradient(ellipse 
 .package-info { flex:1 1 100%; min-width:0; display:flex; align-items:center; gap:4px 11px; }
 .package-info > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .package-info > span:not(.status) { flex-shrink:0; max-width:25%; }
+#package-save-state[data-unsaved] { color:#78561c; font-weight:650; }
 .package-info .status { flex:1 1 8em; min-width:0; min-height:0; padding:0; border:0; background:none; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .package-view > .toolbar { padding:5px 12px; gap:5px 10px; font-size:13px; }
 .package-view .toolbar label { gap:4px; }
@@ -108,6 +109,7 @@ body:has(.package-start) { min-height:100vh; background:radial-gradient(ellipse 
 .package-detail-content { border:0; margin:0; padding:10px; }
 .package-detail-content h3 { overflow-wrap:anywhere; }
 .package-detail-nav .package-field-toggle { margin-left:auto; }
+.package-detail-nav .package-detail-top { width:28px; height:28px; padding:0; line-height:1; font-size:16px; }
 .package-edit-form .edit-grid { min-inline-size:0; }
 .package-edit-form > .small { margin-bottom:6px; }
 .package-fields { grid-template-columns:minmax(0,1fr); }
@@ -1674,6 +1676,7 @@ const seenPackageHeads = new Map();
 const lawyerSections = new Map();
 const lawyerCards = new Map();
 const packageDetailPages = new Map();
+const packageCardDrafts = new Map();
 const packageVersionChoices = new Set();
 let packagePairByContract = new Map(), packageSharedPrimary = new Set();
 let packageVersionBase, packageSectionSlots = new Map(), packageSharedRows = new Map();
@@ -1838,7 +1841,7 @@ function packageFileControl() {
     const file = input.files[0];
     input.value = "";
     if (!file || packageBusy) return;
-    if ((dirty || openEditor || packageHasDetailDraft()) && !window.confirm("当前有尚未导出或尚未确认的修改。继续导入其他数据包？")) return;
+    if ((dirty || packageHasPendingEdits()) && !window.confirm("当前有尚未导出或尚未确认的修改。继续导入其他数据包？")) return;
     packageBusy = root.inert = true;
     setNotice("正在校验数据包…");
     try {
@@ -2061,12 +2064,12 @@ function mountPackage(session,actor,reopened=false) {
   linked = true;
   lastUserSide = "left";
   packageDetailPages.clear();
-  dirty = reopened;
+  packageCardDrafts.clear();
+  dirty = false;
   root.replaceChildren();
   launch();
   session.known = snapshotPackageChanges();
   if (reopened) {
-    byId("package-save-state").textContent = "有修改待导出";
     setNotice("已按"+roleTitle[model.stage]+"身份打开。可随时导出当前进度。");
   } else {
     setNotice("已打开 ZIP。可随时导出当前进度。");
@@ -2123,6 +2126,26 @@ function roleProjection(row,role) {
 }
 function packageRoleRow(row,role) {
   return {...row,...roleProjection(row,role)};
+}
+function packageDraftKey(id) {
+  return packageSharedPrimary.has(id) ? id : packageSharedRows.get(id) ?? id;
+}
+function packagePendingCard(row,role) {
+  if (model.stage===role) return packageCardDrafts.get(packageDraftKey(row.id));
+}
+function packageDraftView(current,role,draft) {
+  if (current.id===draft.id) return draft;
+  // Shared cards can be reopened from either contract. Preserve that version's source fields.
+  const fields = {...current.fields};
+  for (const field of packageFieldNames) {
+    if (!packageBoundFields.includes(field)) fields[field] = draft.fields[field];
+  }
+  return {...current,fields,[role]:structuredClone(draft[role])};
+}
+function keepPackageCardDraft(page,draft,judgment=page.judgment) {
+  page.draft = draft;
+  page.judgment = judgment;
+  if (!page.newCard) packageCardDrafts.set(packageDraftKey(page.rowId),{draft,judgment});
 }
 function usePackageRecord(row,version) {
   for (const [key,value] of Object.entries(packageRecordVersion(version))) {
@@ -2261,8 +2284,7 @@ function capturePackageChange(action) {
     recordLawyerFieldInputs(packageSession.reviewHistory.lawyerFieldInputs,event);
     packageSession.known = next;
     dirty = true;
-    const status = byId("package-save-state");
-    if (status) status.textContent = "有修改待导出";
+    updatePackageSaveState();
   }
 }
 function packageReviewRows(role=model.stage) {
@@ -2270,7 +2292,7 @@ function packageReviewRows(role=model.stage) {
     if (row.replaced_by || !packageRoleHasRow(row,role) ||
         (packageSharedRows.has(row.id) && !packageSharedPrimary.has(row.id))) return false;
     const type = packageListType(row,role);
-    return row[role]?.reviewed || (type && type!=="unrelated");
+    return row[role]?.reviewed || packagePendingCard(row,role) || (type && type!=="unrelated");
   });
 }
 function safeName(name) {
@@ -2331,6 +2353,12 @@ function downloadPackageFile(blob,filename) {
   link.remove();
   setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
+function updatePackageSaveState() {
+  const status = byId("package-save-state");
+  status.textContent = dirty ? "有修改待导出，离开前请保存 ZIP" : "无待导出的修改";
+  status.title = status.textContent;
+  status.toggleAttribute("data-unsaved",dirty);
+}
 function packageInfo() {
   const bar = node("div",null,"package-info");
   const {manifest,actor} = packageSession;
@@ -2338,6 +2366,7 @@ function packageInfo() {
   version.id = "package-version";
   const status = node("span","无待导出的修改","small");
   status.id = "package-save-state";
+  status.setAttribute("role","status");
   bar.append(version,node("span",actor ? "操作者 "+actor.name : "律师终版","small"),status);
   if (manifest.handoff?.actor) bar.append(node("span","上次交接 "+manifest.handoff.actor+" · "+manifest.handoff.action,"small"));
   if (manifest.handoff?.reason) bar.append(node("span","退回说明 "+manifest.handoff.reason,"wrap small"));
@@ -2447,7 +2476,7 @@ function appendPackageLog(dialog) {
 }
 async function savePackage() {
   if (packageBusy || !packageSession?.actor) return;
-  const hasDraft = openEditor || packageHasDetailDraft();
+  const hasDraft = packageHasPendingEdits();
   packageBusy = true;
   try {
     const filename = await choosePackageFilename(packageExportName(model.title,packageSession.actor.name,
@@ -2470,7 +2499,7 @@ async function savePackage() {
     dirty = false;
     packageSession.manifest = manifest;
     byId("package-version").textContent = "第 "+manifest.round+" 轮 · 包版本 "+manifest.revision+" · "+manifest.package_id.slice(0,8);
-    byId("package-save-state").textContent = "无待导出的已确认修改";
+    updatePackageSaveState();
     setNotice("已发起下载当前进度 ZIP。"+(hasDraft ? "当前未确认的编辑仍留在网页。" : ""));
   } catch (error) {
     setNotice("导出失败，当前修改仍保留。"+error.message);
@@ -2563,9 +2592,11 @@ function locatePackageIssue(issue,dialog,{restore,field,editBinding,rowId=issue.
     focusPackageRow(row.id,false,role);
     const detail = packageDetailPages.get(role);
     if (restore && detail?.rowId===row.id) {
-      detail.draft ||= structuredClone(version);
-      detail.draft.fields[keyClause] = restore.section.text;
+      const draft = detail.draft || structuredClone(version);
+      draft.fields[keyClause] = restore.section.text;
+      keepPackageCardDraft(detail,draft);
       updatePackageDetail(detail,row,true);
+      render(true);
     }
     if ((field || editBinding) && model.stage===role) {
       const page = detail?.element;
@@ -2899,7 +2930,7 @@ function packageRoleHasRow(row,role) {
 }
 function packageReviewState(row,role) {
   if (!packageRoleHasRow(row,role)) return "";
-  if (!row[role]?.reviewed) return role+"-pending";
+  if (!row[role]?.reviewed || packagePendingCard(row,role)) return role+"-pending";
   const changed = row[role]?.modified || packageSession.reviewHistory.changed[role].has(row.id);
   return role+(changed ? "-changed" : role==="student" ? "-confirmed" : "-approved");
 }
@@ -2944,10 +2975,12 @@ function packageJudgmentBadge(view,prefix="") {
 }
 function packageReviewStatus(row,role) {
   const state = packageReviewState(row,role);
-  if (!row[role]?.reviewed && packageListType(row,role)==="unrelated") return node("span","无需复核","badge");
+  if (!row[role]?.reviewed && !packagePendingCard(row,role) && packageListType(row,role)==="unrelated") {
+    return node("span","无需复核","badge");
+  }
   const label = packageReviewFilters.find(([value])=>value===state)?.[1];
   const tone = state.endsWith("-changed") ? " package-change-edited" :
-    row[role]?.reviewed ? " package-change-confirmed" : "";
+    state.endsWith("-confirmed") || state.endsWith("-approved") ? " package-change-confirmed" : "";
   const status = node("span",label || "待复核","badge"+tone);
   status.dataset.reviewed = "";
   return status;
@@ -2968,8 +3001,10 @@ function shownPackageRows(role) {
   return model.rows.flatMap(row=>{
     if (row.replaced_by || !packageRoleHasRow(row,role)) return [];
     if (status && packageReviewState(row,filterRole)!==status) return [];
-    const view = packageRoleRow(row,role);
-    const section = packageSlot(view);
+    const current = packageRoleRow(row,role);
+    const pending = packagePendingCard(row,role);
+    const view = pending ? packageDraftView(current,role,pending.draft) : current;
+    const section = packageSlot(current);
     if (section===undefined || !matchesPackageRiskFilter(packageListType(row,role,view),scope,status)) return [];
     if (search && ![row.id,get(view,"风险名称"),get(view,keyEvidence)].some(text=>text.toLowerCase().includes(search))) return [];
     return [{row,view,section}];
@@ -3024,7 +3059,10 @@ function packageCard(row,view,role,next) {
   stylePackageRiskCard(card,view);
   const status = packageReviewStatus(row,role);
   const head = node("div",null,"card-head");
-  head.append(node("strong",get(view,"风险名称") || "缺少风险名称"),packageCardBadges(row,view,role,status));
+  const badges = packageCardBadges(row,view,role,status);
+  const judgment = packagePendingCard(row,role)?.judgment;
+  if (judgment?.action==="remove") badges.prepend(node("span","待确认删除","badge"));
+  head.append(node("strong",get(view,"风险名称") || "缺少风险名称"),badges);
   const removal = roleRemoval(row,view,role);
   if (removal) card.classList.add("package-removed-card");
   const summary = node("dl",null,"summary-grid package-card-summary");
@@ -3037,7 +3075,8 @@ function packageCard(row,view,role,next) {
   advance.disabled = !next;
   actions.append(advance);
   card.append(head,packageCardMetadata(view,packageIsFullMissing(view) ? "全文缺失" : ""));
-  if (removal) card.append(node("p","删除理由："+asText(removal.reason),"wrap small package-removal-reason"));
+  if (judgment?.action==="remove") card.append(node("p","待确认删除："+judgment.reason,"wrap small package-removal-reason"));
+  else if (removal) card.append(node("p","删除理由："+asText(removal.reason),"wrap small package-removal-reason"));
   card.append(summary,actions);
   return card;
 }
@@ -3074,6 +3113,11 @@ function openPackageDetail(row,role,newCard) {
     rowId:row.id, role, newCard, listScroll:current?.listScroll ?? list.scrollTop,
     element:node("div",null,"scroller package-detail-page")
   };
+  const pending = !newCard && packagePendingCard(row,role);
+  if (pending) {
+    page.draft = packageDraftView(packageRoleRow(row,role),role,pending.draft);
+    page.judgment = pending.judgment;
+  }
   page.element.dataset.row = row.id;
   page.element.setAttribute("role","region");
   page.element.setAttribute("aria-label",roleTitle[role]+"标注字段");
@@ -3091,8 +3135,9 @@ function openPackageCounterpart(row,role) {
 function canRemovePackageRow(row) {
   return ["related-hit","related-clear"].includes(packageCardType(row.fields));
 }
-function packageHasDetailDraft() {
-  return [...packageDetailPages.values()].some(page=>page.draft || page.newCard);
+function packageHasPendingEdits() {
+  return !!openEditor || packageCardDrafts.size>0 || [...packageDetailPages.values()].some(page=>page.newCard) ||
+    [...document.querySelectorAll("dialog[open] textarea[data-package-draft]")].some(input=>input.value!==input.defaultValue);
 }
 function packageRowRemoved(row) {
   const latest = latestPackageJudgment(row,lawyerPackageOverride(row) ? "lawyer" : undefined);
@@ -3111,25 +3156,24 @@ function stagePackageJudgment(page,row,triggered) {
   draft.fields[keyEvidence] = "";
   for (const field of packageCardBlankFields(packageCardType(draft.fields))) draft.fields[field] = "";
   if (triggered) Object.assign(draft.fields,{"风险说明":"","修订建议":""});
-  page.draft = draft;
-  page.judgment = {action:packageJudgmentLabels[triggered ? "triggered" : missing ? "missingClear" : "clear"]};
-  updatePackageDetail(page,row,true);
+  keepPackageCardDraft(page,draft,{action:packageJudgmentLabels[triggered ? "triggered" : missing ? "missingClear" : "clear"]});
+  render(true);
 }
 
 function stagePackageRemoval(page,row) {
   const dialog = dialogBox("删除风险卡");
   const reason = node("textarea");
-  dialog.append(node("p","返回详情后，点击「确认复核」才会保存删除。"),labelled("删除原因（必填）",reason),
+  reason.dataset.packageDraft = "";
+  dialog.append(node("p","暂记后可返回列表继续复核。点击「确认复核」后，删除正式生效。"),labelled("删除原因（必填）",reason),
     button("暂记删除",()=>{
       const text = reason.value.trim();
       if (!text) {
         reason.setCustomValidity("请填写删除原因。");
         return reason.reportValidity();
       }
-      page.draft ||= structuredClone(packageRoleRow(row,page.role));
-      page.judgment = {action:"remove",reason:text};
+      keepPackageCardDraft(page,page.draft || structuredClone(packageRoleRow(row,page.role)),{action:"remove",reason:text});
       dialog.close();
-      updatePackageDetail(page,row,true);
+      render(true);
     },"danger"));
   reason.oninput = ()=>reason.setCustomValidity("");
   reason.focus();
@@ -3137,10 +3181,10 @@ function stagePackageRemoval(page,row) {
 
 function stagePackageRestore(page,row) {
   const current = packageRoleRow(row,page.role);
-  page.draft ||= structuredClone(current);
-  page.draft.fields = {...roleRemoval(row,current,page.role).before};
-  page.judgment = {action:"restore",reason:"恢复删除前的标注"};
-  updatePackageDetail(page,row,true);
+  const draft = page.draft || structuredClone(current);
+  draft.fields = {...roleRemoval(row,current,page.role).before};
+  keepPackageCardDraft(page,draft,{action:"restore",reason:"恢复删除前的标注"});
+  render(true);
 }
 
 function addPackageCard(section,sourceId=contractId,alternate,evidenceText="") {
@@ -3244,8 +3288,8 @@ function undoPackageFieldEdit(page,row) {
   const edit = latestPackageFieldEdit(row);
   if (!edit) return;
   const before = edit.rows.find(item=>item.id===row.id).before;
-  page.draft = {...structuredClone(row),...packageRecordVersion(before[page.role+"_view"] ?? before)};
-  updatePackageDetail(page,row,true);
+  keepPackageCardDraft(page,{...structuredClone(row),...packageRecordVersion(before[page.role+"_view"] ?? before)});
+  render(true);
 }
 function packageDraftIssue(draft,requireRiskFields,checkEvidence) {
   const type = packageCardType(draft.fields);
@@ -3292,7 +3336,7 @@ function confirmPackageDetail(page,row) {
       indexRows();
     }
     const oldType = packageCardType(current.fields);
-    const targets = action && !newCard ? sameJudgment(row).filter(part=>part===row || (!part.replaced_by &&
+    const targets = action && !newCard ? sameJudgment(row).filter(part=>part===row || (!part.replaced_by && !packagePendingCard(part,role) &&
       (restoring ? roleRemoval(part,packageRoleRow(part,role),role) :
         !roleRemoval(part,packageRoleRow(part,role),role) && packageListType(part,role)===oldType))) : [row];
     for (const part of targets) {
@@ -3333,6 +3377,7 @@ function confirmPackageDetail(page,row) {
       part[role+"_view"] = result;
       syncEffectivePackageRow(part);
     }
+    packageCardDrafts.delete(packageDraftKey(row.id));
     delete page.draft;
     delete page.judgment;
     delete page.newCard;
@@ -3354,7 +3399,7 @@ function packageReviewPanel(page,row) {
   note.rows = 2;
   note.value = review.note || "";
   note.setAttribute("aria-label",roleTitle[role]+"复核意见");
-  const badge = node("p","本次修改待确认，退出详情会放弃。","small package-draft-notice");
+  const badge = node("p",page.newCard ? "本次修改待确认，退出详情会放弃。" : "改动已暂存，请确认复核。","small package-draft-notice");
   const message = node("p","","small");
   message.setAttribute("role","status");
   const confirm = button("",()=>{message.textContent = confirmPackageDetail(page,row) || "";});
@@ -3366,8 +3411,15 @@ function packageReviewPanel(page,row) {
     confirm.className = reviewed ? "package-review-confirm" : "primary package-review-confirm";
   }
   function saveDraft(edit) {
-    page.draft ||= structuredClone(packageRoleRow(row,role));
-    edit(page.draft);
+    const firstEdit = !page.draft && !page.newCard;
+    const draft = page.draft || structuredClone(packageRoleRow(row,role));
+    edit(draft);
+    keepPackageCardDraft(page,draft);
+    if (firstEdit) {
+      page.element.querySelector(".package-abandon-draft").hidden = false;
+      refreshPackageReviewBadges(row,role);
+      progress();
+    }
     message.textContent = "";
     refreshConfirmation();
   }
@@ -3410,7 +3462,13 @@ function updatePackageDetail(page,row,force=false) {
     packageSlot(current)!==undefined && (deleted || type!=="unrelated");
   const canEdit = editable && !deleted && !removing;
   const navigation = node("div",null,"package-detail-nav");
-  navigation.append(button("返回标注列表",()=>closePackageDetail(role),"package-detail-back"),
+  navigation.append(button("返回标注列表",()=>{
+    if (closePackageDetail(role) && page.draft && !page.newCard) {
+      render(true);
+      const card = packageRoleCards(role).get(row.id);
+      (card?.querySelector(".package-edit-button") || byId(packageSide[role])).focus({preventScroll:true});
+    }
+  },"package-detail-back"),
     button("定位原文",()=>focusPackageRow(row.id,false)));
   if (canComparePackageRole(row,role)) navigation.append(button("对照另一栏",()=>openPackageCounterpart(row,role)));
   const advance = button("下一条",()=>{
@@ -3424,17 +3482,18 @@ function updatePackageDetail(page,row,force=false) {
   const status = packageReviewStatus(row,role);
   const heading = node("div",null,"card-head");
   heading.append(node("h3",get(view,"风险名称") || "缺少风险名称"),
-    page.draft || page.newCard ? packageJudgmentBadge(view) : packageCardBadges(row,view,role,status));
+    page.newCard ? packageJudgmentBadge(view) : packageCardBadges(row,view,role,status));
   const removal = restoring ? null : savedRemoval;
   body.append(heading,packageCardMetadata(view,row.id));
   if (page.editing && canEdit) {
     const editor = node("div",null,"package-edit-form");
     editPanel(structuredClone(shown),editor,{
       toolbar:navigation,
-      stage:edited=>{page.draft = edited;},
+      stage:edited=>keepPackageCardDraft(page,edited),
       onExit:()=>{
         page.editing = false;
         updatePackageDetail(page,row,true);
+        if (page.draft && !page.newCard) render(true);
         element.querySelector(".package-field-toggle")?.focus({preventScroll:true});
       }
     });
@@ -3444,12 +3503,20 @@ function updatePackageDetail(page,row,force=false) {
     navigation.querySelector("button:not(:disabled)")?.focus({preventScroll:true});
     return;
   }
-  if (canEdit) navigation.append(button("编辑字段",()=>{
-    if (openEditor) return setNotice("请先应用或取消当前字段修改。");
-    openEditor = row.id;
-    page.editing = true;
-    updatePackageDetail(page,row,true);
-  },"primary package-field-toggle"));
+  if (canEdit) {
+    const up = button("↑",()=>{
+      element.scrollTop = 0;
+      element.querySelector(".package-review-confirm")?.focus();
+    },"package-detail-top");
+    up.title = "返回卡片顶部";
+    up.setAttribute("aria-label",up.title);
+    navigation.append(button("编辑字段",()=>{
+      if (openEditor) return setNotice("请先应用或取消当前字段修改。");
+      openEditor = row.id;
+      page.editing = true;
+      updatePackageDetail(page,row,true);
+    },"primary package-field-toggle"),up);
+  }
   if (canEdit && !page.draft && !page.newCard && latestPackageFieldEdit(row)) {
     navigation.append(button("撤回上次字段修改",()=>undoPackageFieldEdit(page,row)));
   }
@@ -3458,11 +3525,16 @@ function updatePackageDetail(page,row,force=false) {
     commands.append(button("恢复风险卡",()=>stagePackageRestore(page,row),"primary"));
   }
   if (removal) commands.append(button("查看删除记录",()=>showLogs(row.id)));
-  if (page.draft && !page.newCard) commands.append(button("放弃未确认改动",()=>{
-    delete page.draft;
-    delete page.judgment;
-    updatePackageDetail(page,row,true);
-  }));
+  if (editable && !page.newCard) {
+    const abandon = button("放弃上次改动",()=>{
+      packageCardDrafts.delete(packageDraftKey(row.id));
+      delete page.draft;
+      delete page.judgment;
+      render(true);
+    },"package-abandon-draft");
+    abandon.hidden = !page.draft;
+    commands.append(abandon);
+  }
   if (canEdit && !restoring && !page.newCard) {
     if (canRemovePackageRow(shown)) {
       commands.append(button("删除风险卡",()=>stagePackageRemoval(page,row),"danger"));
@@ -4000,8 +4072,8 @@ function choose(id, entries) {
   return select;
 }
 function changed(action) {
-  dirty = true;
   if (packageMode) capturePackageChange(action);
+  else dirty = true;
 }
 function setNotice(message) {
   const status = byId("message");
@@ -4043,7 +4115,7 @@ function progress() {
   if (packageMode) {
     for (const role of packageRoles) {
       const required = packageReviewRows(role);
-      byId(role+"-progress").textContent = "已复核 "+required.filter(row=>row[role]?.reviewed).length+" / "+required.length;
+      byId(role+"-progress").textContent = "已复核 "+required.filter(row=>packageReviewState(row,role)!==role+"-pending").length+" / "+required.length;
     }
     return;
   }
@@ -4544,7 +4616,7 @@ function editPanel(row,article,options={}) {
       options.stage(row);
       openEditor = "";
       options.onExit();
-      setNotice("字段修改暂存于详情，请点击「确认复核」。");
+      setNotice("字段修改已暂存，请点击「确认复核」。");
       return;
     }
     dirty = true;
@@ -4728,7 +4800,8 @@ function editDiscussion(kind,{row,entry}={}) {
   dialog.setAttribute("aria-label",heading);
   const input = node("textarea");
   input.rows = 4;
-  input.value = entry?.text || "";
+  input.defaultValue = entry?.text || "";
+  if (packageMode) input.dataset.packageDraft = "";
   const rowId = entry?.row_id || row?.id;
   const target = rowById.get(rowId);
   dialog.append(node("p",target ? discussionSource(target) : "整份合同", "small discussion-source"),labelled(title,input));
@@ -5433,10 +5506,14 @@ function launch() {
   render();
 }
 window.addEventListener("beforeunload",event => {
-  if (openEditor || dirty || (packageMode && packageHasDetailDraft())) {
-    event.preventDefault();
-    event.returnValue = true;
-  }
+  if (packageMode) {
+    const pending = packageHasPendingEdits();
+    if (!dirty && !pending) return;
+    setNotice(pending ? "请先完成并保存当前编辑，再点「导出当前进度 ZIP」。" :
+      "有修改待导出。请点「导出当前进度 ZIP」保存后再离开。");
+  } else if (!dirty && !openEditor) return;
+  event.preventDefault();
+  event.returnValue = true;
 });
 if (packageMode) bootPackage();
 else root.textContent = "请打开已构建的合同复核工具.html。";
