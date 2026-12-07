@@ -1,6 +1,8 @@
 ---
 name: contract-review
 description: 二轮规则优化的合同标注复核。支持从飞书或用户上传的 Word 与标注 Excel 生成初始 ZIP，诊断建包失败并在用户确认后处理 Word 副本（含图片文字和表格转录），打开交接 ZIP、验收历史律师终版及导出 Excel。识别只报合同类型或「生成某类合同 HTML」等说法，使用固定复核工具。预埋和飞书交付按工作流确认。
+metadata:
+  version: "3.0"
 ---
 
 # 二轮合同复核
