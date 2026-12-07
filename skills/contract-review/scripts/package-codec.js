@@ -11,6 +11,8 @@ const packageJudgmentLabels = {
   triggered:"标记为触发",clear:"标记为相关未触发",unrelated:"标记为不相关",missingClear:"标记为未触发"
 };
 const packageJudgmentActions = new Set(["remove","restore","add",...Object.values(packageJudgmentLabels)]);
+const packageBlankCleanupKind = "blank-cleanup";
+const packageSyncAction = "同步已保存的复核版本";
 const packageLimit = 200 * 1024 * 1024;
 const packageMember = /^(?:manifest\.json|baseline\.json|activity\/[0-9a-f-]{36}\.json|sources\/\d+\.[a-z0-9]+)$/;
 const packageStateKeys = ["stage","review_questions","lawyer_suggestions","lawyer_opinion_required","role_views","review_related"];
@@ -53,23 +55,52 @@ function packageCardBlankFields(type) {
   if (type==="unrelated") return ["风险判断关键证据","关联条款类型","关联条款属性","关联条款原文",...explanation];
   return [];
 }
+function packageBlankCleanupType(fields) {
+  // An unused category or evidence value must not conceal an otherwise clear absence record.
+  if (!fields["条款原文"]?.trim() && fields["条款与规则是否相关"]==="否") {
+    if (fields["是否触发该风险"]==="是") return "no-clause";
+    if (fields["是否触发该风险"]==="否") return "missing-clear";
+  }
+  return packageCardType(fields);
+}
+function cleanPackageBlankFields(fields) {
+  let cleaned = fields;
+  for (const field of packageCardBlankFields(packageBlankCleanupType(fields))) {
+    if (typeof fields[field]!=="string" || fields[field]==="") continue;
+    if (cleaned===fields) cleaned = {...fields};
+    cleaned[field] = "";
+  }
+  return cleaned;
+}
+function cleanPackageBlankVersion(version) {
+  if (!version?.fields) return version;
+  const fields = cleanPackageBlankFields(version.fields);
+  return fields===version.fields ? version : {...version,fields};
+}
+function cleanImportedPackageRow(row) {
+  const fields = cleanPackageBlankFields(row.fields);
+  const submitted = row.submitted_fields && cleanPackageBlankFields(row.submitted_fields);
+  const student = cleanPackageBlankVersion(row.student_view);
+  const lawyer = cleanPackageBlankVersion(row.lawyer_view);
+  if (fields===row.fields && submitted===row.submitted_fields && student===row.student_view && lawyer===row.lawyer_view) return row;
+  const cleaned = {...row,fields};
+  if (submitted!==row.submitted_fields) cleaned.submitted_fields = submitted;
+  if (student!==row.student_view) cleaned.student_view = student;
+  if (lawyer!==row.lawyer_view) cleaned.lawyer_view = lawyer;
+  return cleaned;
+}
 function cleanInitialPackageFields(rows) {
   const summary = new Map();
   for (const row of rows) {
     const fields = row.fields;
-    // An unused category or evidence value must not conceal an otherwise clear absence record.
-    const missing = !fields["条款原文"].trim() && fields["条款与规则是否相关"]==="否";
-    const trigger = fields["是否触发该风险"];
-    const type = missing && trigger==="是" ? "no-clause" :
-      missing && trigger==="否" ? "missing-clear" : packageCardType(fields);
+    const type = packageBlankCleanupType(fields);
     row.original_fields = {...fields};
-    const blanks = packageCardBlankFields(type).filter(field=>fields[field]!=="");
-    if (!blanks.length) continue;
+    row.fields = cleanPackageBlankFields(fields);
+    if (row.fields===fields) continue;
     if (!summary.has(type)) summary.set(type,{type,rows:0,fields:{}});
     const entry = summary.get(type);
     entry.rows++;
-    for (const field of blanks) {
-      fields[field] = "";
+    for (const field of packageCardBlankFields(type).filter(field=>fields[field]!==row.fields[field])) {
       entry.fields[field] = (entry.fields[field] || 0)+1;
     }
   }
@@ -237,6 +268,14 @@ function replayPackage(baseline,events) {
       packageRoles.includes(event.role) && typeof event.actor==="string" && event.actor.trim() &&
       Array.isArray(event.rows) && Array.isArray(event.state) && packageEventMatchesStage(event,project.stage),
       "操作编号、顺序或复核角色无效。");
+    if (event.kind===packageBlankCleanupKind) {
+      requirePackage(event.action===packageSyncAction && !event.state.length && event.rows.length &&
+        new Set(event.rows.map(change=>change.id)).size===event.rows.length && event.rows.every(({before,after})=>{
+          if (!before?.fields) return false;
+          const cleaned = cleanImportedPackageRow(before);
+          return cleaned!==before && samePackageValue(cleaned,after);
+        }),"导入字段清理记录无效。");
+    }
     ids.add(event.id);
     for (const {id,before,after} of event.rows) {
       requirePackage(samePackageValue(rows.get(id),before) && after?.id===id && after.fields,"操作中的标注原值不匹配："+id);

@@ -244,6 +244,8 @@ const packageJudgmentLabels = {
   triggered:"标记为触发",clear:"标记为相关未触发",unrelated:"标记为不相关",missingClear:"标记为未触发"
 };
 const packageJudgmentActions = new Set(["remove","restore","add",...Object.values(packageJudgmentLabels)]);
+const packageBlankCleanupKind = "blank-cleanup";
+const packageSyncAction = "同步已保存的复核版本";
 const packageLimit = 200 * 1024 * 1024;
 const packageMember = /^(?:manifest\.json|baseline\.json|activity\/[0-9a-f-]{36}\.json|sources\/\d+\.[a-z0-9]+)$/;
 const packageStateKeys = ["stage","review_questions","lawyer_suggestions","lawyer_opinion_required","role_views","review_related"];
@@ -286,23 +288,52 @@ function packageCardBlankFields(type) {
   if (type==="unrelated") return ["风险判断关键证据","关联条款类型","关联条款属性","关联条款原文",...explanation];
   return [];
 }
+function packageBlankCleanupType(fields) {
+  // An unused category or evidence value must not conceal an otherwise clear absence record.
+  if (!fields["条款原文"]?.trim() && fields["条款与规则是否相关"]==="否") {
+    if (fields["是否触发该风险"]==="是") return "no-clause";
+    if (fields["是否触发该风险"]==="否") return "missing-clear";
+  }
+  return packageCardType(fields);
+}
+function cleanPackageBlankFields(fields) {
+  let cleaned = fields;
+  for (const field of packageCardBlankFields(packageBlankCleanupType(fields))) {
+    if (typeof fields[field]!=="string" || fields[field]==="") continue;
+    if (cleaned===fields) cleaned = {...fields};
+    cleaned[field] = "";
+  }
+  return cleaned;
+}
+function cleanPackageBlankVersion(version) {
+  if (!version?.fields) return version;
+  const fields = cleanPackageBlankFields(version.fields);
+  return fields===version.fields ? version : {...version,fields};
+}
+function cleanImportedPackageRow(row) {
+  const fields = cleanPackageBlankFields(row.fields);
+  const submitted = row.submitted_fields && cleanPackageBlankFields(row.submitted_fields);
+  const student = cleanPackageBlankVersion(row.student_view);
+  const lawyer = cleanPackageBlankVersion(row.lawyer_view);
+  if (fields===row.fields && submitted===row.submitted_fields && student===row.student_view && lawyer===row.lawyer_view) return row;
+  const cleaned = {...row,fields};
+  if (submitted!==row.submitted_fields) cleaned.submitted_fields = submitted;
+  if (student!==row.student_view) cleaned.student_view = student;
+  if (lawyer!==row.lawyer_view) cleaned.lawyer_view = lawyer;
+  return cleaned;
+}
 function cleanInitialPackageFields(rows) {
   const summary = new Map();
   for (const row of rows) {
     const fields = row.fields;
-    // An unused category or evidence value must not conceal an otherwise clear absence record.
-    const missing = !fields["条款原文"].trim() && fields["条款与规则是否相关"]==="否";
-    const trigger = fields["是否触发该风险"];
-    const type = missing && trigger==="是" ? "no-clause" :
-      missing && trigger==="否" ? "missing-clear" : packageCardType(fields);
+    const type = packageBlankCleanupType(fields);
     row.original_fields = {...fields};
-    const blanks = packageCardBlankFields(type).filter(field=>fields[field]!=="");
-    if (!blanks.length) continue;
+    row.fields = cleanPackageBlankFields(fields);
+    if (row.fields===fields) continue;
     if (!summary.has(type)) summary.set(type,{type,rows:0,fields:{}});
     const entry = summary.get(type);
     entry.rows++;
-    for (const field of blanks) {
-      fields[field] = "";
+    for (const field of packageCardBlankFields(type).filter(field=>fields[field]!==row.fields[field])) {
       entry.fields[field] = (entry.fields[field] || 0)+1;
     }
   }
@@ -470,6 +501,14 @@ function replayPackage(baseline,events) {
       packageRoles.includes(event.role) && typeof event.actor==="string" && event.actor.trim() &&
       Array.isArray(event.rows) && Array.isArray(event.state) && packageEventMatchesStage(event,project.stage),
       "操作编号、顺序或复核角色无效。");
+    if (event.kind===packageBlankCleanupKind) {
+      requirePackage(event.action===packageSyncAction && !event.state.length && event.rows.length &&
+        new Set(event.rows.map(change=>change.id)).size===event.rows.length && event.rows.every(({before,after})=>{
+          if (!before?.fields) return false;
+          const cleaned = cleanImportedPackageRow(before);
+          return cleaned!==before && samePackageValue(cleaned,after);
+        }),"导入字段清理记录无效。");
+    }
     ids.add(event.id);
     for (const {id,before,after} of event.rows) {
       requirePackage(samePackageValue(rows.get(id),before) && after?.id===id && after.fields,"操作中的标注原值不匹配："+id);
@@ -2058,6 +2097,7 @@ function mountPackage(session,actor,reopened=false) {
   packageSharedPrimary = new Set(shared.map(([a])=>a));
   packageVersionChoices.clear();
   session.reviewHistory = indexPackageReviews(session);
+  const cleanup = recordImportedBlankCleanup();
   bindModel();
   contractId = packagePairByContract.get(contractId)?.contracts[0] || contractId;
   selected = activeSectionId = openEditor = pendingSide = "";
@@ -2065,15 +2105,19 @@ function mountPackage(session,actor,reopened=false) {
   lastUserSide = "left";
   packageDetailPages.clear();
   packageCardDrafts.clear();
-  dirty = false;
+  dirty = !!cleanup;
   root.replaceChildren();
   launch();
   session.known = snapshotPackageChanges();
-  if (reopened) {
+  if (cleanup) {
+    updatePackageSaveState();
+    setNotice("已清理应留空的字段。请导出当前进度 ZIP 保存。");
+  } else if (reopened) {
     setNotice("已按"+roleTitle[model.stage]+"身份打开。可随时导出当前进度。");
   } else {
     setNotice("已打开 ZIP。可随时导出当前进度。");
   }
+  showPackageBlankCheck(cleanup);
 }
 
 function snapshotPackageChanges(project=model) {
@@ -2108,16 +2152,19 @@ function originalPackageVersion(row,initial) {
 }
 function lawyerPackageOverride(row) {
   if (row.lawyer?.override===true) return row.lawyer_view ?? row;
-  return packageSession.reviewHistory.overrides.get(row.id);
+  return cleanPackageBlankVersion(packageSession.reviewHistory.overrides.get(row.id));
+}
+function isLegacyStudentCopy(version,legacy) {
+  return legacy && (samePackageValue(version,legacy.copy) || samePackageValue(version,cleanPackageBlankVersion(legacy.copy)));
 }
 function studentPackageVersion(row) {
   if (row.student_view) {
     const legacy = packageSession.reviewHistory.legacyStudentViews.get(row.id);
-    return legacy && samePackageValue(row.student_view,legacy.copy) ? legacy.prior : row.student_view;
+    return isLegacyStudentCopy(row.student_view,legacy) ? cleanPackageBlankVersion(legacy.prior) : row.student_view;
   }
   const initial = packageSession.reviewHistory.initial.get(row.id);
   if (row.submitted_fields) return {...(initial || row),fields:row.submitted_fields};
-  if (lawyerPackageOverride(row)) return originalPackageVersion(row,initial) ?? row;
+  if (lawyerPackageOverride(row)) return cleanPackageBlankVersion(originalPackageVersion(row,initial)) ?? row;
   return row;
 }
 function roleProjection(row,role) {
@@ -2161,8 +2208,7 @@ function syncEffectivePackageRow(row) {
   }
   usePackageRecord(row,override ?? studentPackageVersion(row));
 }
-function packageEvent(action,before,next,seq) {
-  const {id,name} = packageSession.actor;
+function packageEvent(action,before,next) {
   const rows = [];
   for (const [rowId,after] of next.rows) {
     const prior = before.rows.get(rowId) ?? null;
@@ -2172,9 +2218,25 @@ function packageEvent(action,before,next,seq) {
   for (const key of packageStateKeys) {
     if (!samePackageValue(before.state[key],next.state[key])) state.push({key,before:before.state[key],after:next.state[key]});
   }
-  if (!rows.length && !state.length) return null;
-  return {id:crypto.randomUUID(),seq,actor_id:id,actor:name,role:model.stage,round:packageSession.manifest.round,
+  if (rows.length || state.length) return makePackageEvent(action,rows,state);
+}
+function makePackageEvent(action,rows,state) {
+  const {id,name} = packageSession.actor;
+  return {id:crypto.randomUUID(),seq:packageSession.events.length+1,actor_id:id,actor:name,role:model.stage,round:packageSession.manifest.round,
     at:new Date().toISOString(),action,rows,state};
+}
+function recordImportedBlankCleanup() {
+  const changes = [];
+  model.rows = model.rows.map(before=>{
+    const after = cleanImportedPackageRow(before);
+    if (after!==before) changes.push(structuredClone({id:before.id,before,after}));
+    return after;
+  });
+  if (!changes.length) return;
+  // Reuse the system sync action so older tools do not count the cleanup as a reviewer edit.
+  const event = {...makePackageEvent(packageSyncAction,changes,[]),kind:packageBlankCleanupKind};
+  packageSession.events.push(event);
+  return event;
 }
 const packageBindingChanged = (before,after)=>["contract_id","rule_id","scope","section_id","matter_id"]
   .some(key=>before?.[key]!==after[key]);
@@ -2192,7 +2254,7 @@ function recordFieldInputs(inputs,id,before,after) {
   if (original.size) inputs.set(id,original);
 }
 function recordLawyerFieldInputs(inputs,{role,action,rows}) {
-  if (role!=="lawyer" || action==="同步已保存的复核版本") return;
+  if (role!=="lawyer" || action===packageSyncAction) return;
   for (const {id,before,after} of rows) recordFieldInputs(inputs,id,before,after);
 }
 function indexPackageReviews({baseline,events}) {
@@ -2220,7 +2282,7 @@ function indexPackageReviews({baseline,events}) {
   }
   for (const event of events) {
     const {role,action,rows} = event;
-    if (action==="同步已保存的复核版本") continue;
+    if (action===packageSyncAction) continue;
     recordLawyerFieldInputs(lawyerFieldInputs,event);
     for (const {id,before,after} of rows) {
       if (role==="student" && packageAnnotationChanged(before?.student_view,after.student_view)) {
@@ -2228,7 +2290,7 @@ function indexPackageReviews({baseline,events}) {
         if (overrides.has(id) && ["确认当前筛选的风险卡","确认所有未复核的标注","复核确认","确认删除结果"].includes(action) &&
             !packageAnnotationChanged(before,after) && !packageAnnotationChanged(after,after.student_view)) {
           const legacy = legacyStudentViews.get(id);
-          const prior = legacy && samePackageValue(before.student_view,legacy.copy) ? legacy.prior : before.student_view;
+          const prior = isLegacyStudentCopy(before.student_view,legacy) ? legacy.prior : before.student_view;
           legacyStudentViews.set(id,{copy:after.student_view,prior});
         } else legacyStudentViews.delete(id);
       }
@@ -2278,7 +2340,7 @@ function capturePackageChange(action) {
     if (row[role]?.reviewed && !wasReviewed) row[role+"_view"] ||= packageRecordVersion(roleProjection(row,role));
   }
   const next = snapshotPackageChanges();
-  const event = packageEvent(action,packageSession.known,next,packageSession.events.length+1);
+  const event = packageEvent(action,packageSession.known,next);
   if (event) {
     packageSession.events.push(event);
     recordLawyerFieldInputs(packageSession.reviewHistory.lawyerFieldInputs,event);
@@ -2429,6 +2491,66 @@ function showPackageDiscussion() {
   dialog.append(actions);
   appendDiscussion(dialog,model.stage==="lawyer");
 }
+function importedBlankChanges({before,after}) {
+  const snapshots = [
+    ["当前标注",before.fields,after.fields],
+    ["实习生快照",before.student_view?.fields,after.student_view?.fields],
+    ["律师快照",before.lawyer_view?.fields,after.lawyer_view?.fields],
+    ["历史交接快照",before.submitted_fields,after.submitted_fields]
+  ];
+  return snapshots.flatMap(([label,prior,current])=>{
+    if (!prior) return [];
+    const type = packageBlankCleanupType(prior);
+    return packageCardBlankFields(type).filter(field=>prior[field]!==current[field])
+      .map(field=>({label,type,field,value:prior[field]}));
+  });
+}
+function summarizeImportedBlanks(changes) {
+  const summary = new Map();
+  let fields = 0;
+  for (const change of changes) {
+    const types = new Set();
+    for (const {type,field} of importedBlankChanges(change)) {
+      if (!summary.has(type)) summary.set(type,{type,rows:0,fields:{}});
+      const counts = summary.get(type).fields;
+      counts[field] = (counts[field] || 0)+1;
+      types.add(type);
+      fields++;
+    }
+    for (const type of types) summary.get(type).rows++;
+  }
+  return {fields,summary:[...summary.values()]};
+}
+function packageBlankSummaryList(summary,unit) {
+  const list = node("ul");
+  for (const {type,rows,fields} of summary) {
+    const counts = Object.entries(fields).map(([field,count])=>field+" "+count+unit).join("、");
+    list.append(node("li",packageCardLabels.get(type)+"（"+rows+" 条） · "+counts));
+  }
+  return list;
+}
+function showPackageBlankCheck(cleanup) {
+  const title = "导入留空字段检查";
+  const dialog = dialogBox(title);
+  dialog.setAttribute("aria-label",title);
+  const count = "已检查 "+model.rows.length+" 条标注。";
+  const unclassified = model.rows.filter(row=>!packageCardType(row.fields)).length;
+  const actions = node("div",null,"row-actions");
+  const proceed = button("继续复核",()=>dialog.close(),cleanup ? undefined : "primary");
+  actions.append(proceed);
+  if (cleanup) {
+    const {fields,summary} = summarizeImportedBlanks(cleanup.rows);
+    dialog.append(node("p",count+"已清理 "+cleanup.rows.length+" 条标注的 "+fields+" 处字段值（含角色及历史交接快照）。"),
+      packageBlankSummaryList(summary," 处"),
+      node("p","改动已记入「更多 → 复核记录」。请导出当前进度 ZIP 保存清理结果。"));
+    actions.append(button("导出当前进度 ZIP",()=>{dialog.close();savePackage();},"primary"));
+  } else {
+    dialog.append(node("p",count+"未发现需要自动清空的字段。"));
+  }
+  if (unclassified) dialog.append(node("p","另有 "+unclassified+" 条标注无法归入五类，请核对条款原文、相关性和触发判断。"));
+  dialog.append(actions);
+  proceed.focus();
+}
 function appendPackageLog(dialog) {
   const cleanup = packageSession.baseline.initial_blank_cleanup;
   if (cleanup?.length) {
@@ -2436,23 +2558,27 @@ function appendPackageLog(dialog) {
     const totalFields = cleanup.reduce((total,item)=>total+Object.values(item.fields).reduce((sum,n)=>sum+n,0),0);
     const summary = node("details",null,"package-history");
     summary.append(node("summary","建包自动清空留空字段 · "+totalRows+" 条卡片 · "+totalFields+" 个单元格"));
-    const list = node("ul");
-    for (const {type,rows,fields} of cleanup) {
-      const counts = Object.entries(fields).map(([field,count])=>field+" "+count+" 格").join("、");
-      list.append(node("li",packageCardLabels.get(type)+"（"+rows+" 条） · "+counts));
-    }
-    summary.append(list);
+    summary.append(packageBlankSummaryList(cleanup," 格"));
     dialog.append(summary);
   }
   const log = node("details",null,"package-history");
   log.append(node("summary","按人员和轮次查看操作（"+packageSession.events.length+"）"));
   for (const event of [...packageSession.events].reverse()) {
     const entry = node("details",null,"change");
-    entry.append(node("summary","第 "+event.round+" 轮 · "+roleTitle[event.role]+" "+event.actor+" · "+event.action+" · "+event.at));
+    const cleanup = event.kind===packageBlankCleanupKind;
+    const label = cleanup ? "系统 · 导入自动清空留空字段 · "+event.rows.length+" 条标注" :
+      roleTitle[event.role]+" "+event.actor+" · "+event.action;
+    entry.append(node("summary","第 "+event.round+" 轮 · "+label+" · "+event.at));
     entry.addEventListener("toggle",()=>{
       if (!entry.open || entry.children.length>1) return;
       for (const change of event.rows) {
         entry.append(node("strong",[change.id,...packageSourceFields.map(field=>change.after.fields[field])].filter(Boolean).join(" · ")));
+        if (cleanup) {
+          for (const {label,field,value} of importedBlankChanges(change)) {
+            entry.append(node("p",label+" · "+field+"\n原值　"+value+"\n改后　（空）","wrap small"));
+          }
+          continue;
+        }
         const view = event.role+"_view";
         const prior = change.before?.[view]?.fields ?? change.before?.fields;
         const current = change.after[view]?.fields ?? change.after.fields;
@@ -2485,7 +2611,7 @@ async function savePackage() {
     root.inert = true;
     capturePackageChange("保存本轮修改");
     for (const row of model.rows) syncEffectivePackageRow(row);
-    capturePackageChange("同步已保存的复核版本");
+    capturePackageChange(packageSyncAction);
     setNotice("正在生成 ZIP…");
     const prior = packageSession.manifest;
     const manifest = {
@@ -3182,7 +3308,7 @@ function stagePackageRemoval(page,row) {
 function stagePackageRestore(page,row) {
   const current = packageRoleRow(row,page.role);
   const draft = page.draft || structuredClone(current);
-  draft.fields = {...roleRemoval(row,current,page.role).before};
+  draft.fields = cleanPackageBlankFields({...roleRemoval(row,current,page.role).before});
   keepPackageCardDraft(page,draft,{action:"restore",reason:"恢复删除前的标注"});
   render(true);
 }
@@ -3273,12 +3399,13 @@ function latestPackageFieldEdit(row) {
   const version = roleProjection(row,role);
   for (let index = packageSession.events.length-1; index>=0; index--) {
     const event = packageSession.events[index];
+    if (event.kind===packageBlankCleanupKind) continue;
     if (event.round!==packageSession.manifest.round || event.role!==model.stage) break;
     const change = event.rows.find(item=>item.id===row.id);
     if (!change) continue;
     if (!change.before || !samePackageValue(change.before.review_history,change.after.review_history)) break;
-    const before = packageRecordVersion(change.before[role+"_view"] ?? change.before);
-    const after = packageRecordVersion(change.after[role+"_view"] ?? change.after);
+    const before = packageRecordVersion(cleanPackageBlankVersion(change.before[role+"_view"] ?? change.before));
+    const after = packageRecordVersion(cleanPackageBlankVersion(change.after[role+"_view"] ?? change.after));
     if (samePackageValue(before,after)) continue;
     if (["编辑标注字段","编辑标注字段并确认"].includes(event.action) && samePackageValue(version,after)) return event;
     break;
@@ -3288,7 +3415,8 @@ function undoPackageFieldEdit(page,row) {
   const edit = latestPackageFieldEdit(row);
   if (!edit) return;
   const before = edit.rows.find(item=>item.id===row.id).before;
-  keepPackageCardDraft(page,{...structuredClone(row),...packageRecordVersion(before[page.role+"_view"] ?? before)});
+  const version = cleanPackageBlankVersion(before[page.role+"_view"] ?? before);
+  keepPackageCardDraft(page,{...structuredClone(row),...packageRecordVersion(version)});
   render(true);
 }
 function packageDraftIssue(draft,requireRiskFields,checkEvidence) {
@@ -3556,7 +3684,7 @@ function updatePackageDetail(page,row,force=false) {
   const unexpected = packageCardBlankFields(type).filter(field=>get(shown,field).trim());
   if (unexpected.length) body.append(node("p","按此卡片类型应留空的字段："+unexpected.join("、")+"。请核对原值。","small package-validation-problem"));
   const {initial,lawyerFieldInputs} = packageSession.reviewHistory;
-  const original = originalPackageVersion(row,initial.get(row.id))?.fields;
+  const original = cleanPackageBlankVersion(originalPackageVersion(row,initial.get(row.id)))?.fields;
   const lawyerInput = lawyerFieldInputs.get(row.id);
   const compare = field=>role==="student" ||
     (lawyerInput?.has(field) && lawyerInput.get(field)!==get(shown,field)) ||
@@ -4040,7 +4168,7 @@ const isReviewed = row => model.stage === "student" ? !!row.student?.reviewed :
   !!row.lawyer?.reviewed && (packageMode || model.stage === "final" || hasLawyerOpinion(row));
 const removedRisk = row => get(row,riskField)==="否" && (packageMode ? packageRowRemoved(row) : requiresRiskReview(row));
 const originalValue = (row, field) => asText((packageMode ?
-  packageReviewOriginFields(row,packageSession?.reviewHistory.initial.get(row.id)) : row.original_fields)?.[field]);
+  cleanPackageBlankFields(packageReviewOriginFields(row,packageSession?.reviewHistory.initial.get(row.id)) ?? {}) : row.original_fields)?.[field]);
 const byId = id => document.getElementById(id);
 
 function node(tag, label, className) {
