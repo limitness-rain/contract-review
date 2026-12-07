@@ -484,15 +484,20 @@ def blocks(container):
 
 
 class WordNumbering:
-    def __init__(self, definition):
+    def __init__(self, definition, *, continue_lists=False, intake=False):
         self.levels = {}
         self.counts = {}
+        self.families = {}
+        self.seen = set()
+        self.continue_lists = continue_lists
+        self.intake = intake
         self.unsupported = False
         if definition is None:
             return
         abstracts = {node.get(W + "abstractNumId"): node for node in definition.findall(W + "abstractNum")}
         for instance in definition.findall(W + "num"):
-            abstract = abstracts.get(value(instance, W + "abstractNumId"))
+            abstract_id = value(instance, W + "abstractNumId")
+            abstract = abstracts.get(abstract_id)
             if abstract is None:
                 continue
             levels = {lvl.get(W + "ilvl", "0"): (lvl, None) for lvl in abstract.findall(W + "lvl")}
@@ -503,10 +508,14 @@ class WordNumbering:
                     override_level = levels.get(key, (None, None))[0]
                 if override_level is not None:
                     levels[key] = (override_level, value(override, W + "startOverride"))
-            self.levels[instance.get(W + "numId")] = levels
+            number_id = instance.get(W + "numId")
+            self.levels[number_id] = levels
+            self.families[number_id] = abstract_id
 
-    @staticmethod
-    def render(number, formatting):
+    def render(self, number, formatting):
+        if self.intake and formatting in {"lowerLetter", "upperLetter"} and 0 < number <= 2600:
+            alphabet_start = ord("a" if formatting == "lowerLetter" else "A")
+            return chr(alphabet_start + (number - 1) % 26) * ((number - 1) // 26 + 1)
         if formatting in {"decimal", "decimalHalfWidth"}:
             return str(number)
         if formatting in {"decimalFullWidth", "decimalFullWidth2"}:
@@ -547,23 +556,32 @@ class WordNumbering:
         node = levels[level][0]
         template = value(node, W + "lvlText")
         kind = value(node, W + "numFmt")
-        if kind == "bullet" or not template:
+        if not self.intake and (kind == "bullet" or not template):
             return "", False
 
         def start(key):
-            level_node, overridden = levels[key]
-            return int(overridden or value(level_node, W + "start") or "1")
+            level_node, overridden = levels.get(key, (None, None))
+            return int(overridden or (value(level_node, W + "start") if level_node is not None else "") or "1")
 
-        active = self.counts.setdefault(number_id, {})
-        active[level] = active.get(level, start(level) - 1) + 1
+        counter_id = self.families[number_id] if self.continue_lists else number_id
+        active = self.counts.setdefault(counter_id, {})
+        if self.continue_lists and levels[level][1] and (number_id, level) not in self.seen:
+            active[level] = start(level)
+        else:
+            active[level] = active.get(level, start(level) - 1) + 1
+        self.seen.add((number_id, level))
         for key in list(active):
             if int(key) <= int(level):
                 continue
-            restart = value(levels[key][0], W + "lvlRestart")
+            restart = value(levels[key][0], W + "lvlRestart") if key in levels else ""
             if restart != "0" and int(level) < int(restart or key):
                 del active[key]
+        if kind in {"bullet", "none"} or not template:
+            return "", False
+
         def number_at(key):
-            return self.render(active.get(key, start(key)), value(levels[key][0], W + "numFmt"))
+            fmt = value(levels[key][0], W + "numFmt") if key in levels else ""
+            return self.render(active.get(key, start(key)), fmt or ("decimal" if self.intake else ""))
 
         try:
             label = re.sub(r"%([1-9])", lambda match: number_at(str(int(match[1]) - 1)), template)
@@ -576,7 +594,7 @@ class WordNumbering:
 
 
 
-def docx_contract(path, contract_id=None, name=None):
+def docx_contract(path, contract_id=None, name=None, *, intake=False):
     path = Path(path)
     if path.suffix.lower() != ".docx":
         raise ValueError("此命令读取 .docx。旧版 .doc 请用 Word 或 LibreOffice 转存为 .docx 后校对，PDF 请另行提取。")
@@ -602,7 +620,10 @@ def docx_contract(path, contract_id=None, name=None):
         raise ValueError("Word 文件没有可读取的正文。")
 
     full_blocks, sections, sections_ended = [], [], False
-    numbering = WordNumbering(numbering_xml)
+    numbering = WordNumbering(numbering_xml, intake=intake)
+    families = list(numbering.families.values())
+    continued = (WordNumbering(numbering_xml, continue_lists=True, intake=True)
+                 if intake and len(set(families)) < len(families) else None)
     for node in blocks(body):
         is_table = tagname(node) == "tbl"
         rows = table_rows(node, numbering) if is_table else None
@@ -622,6 +643,12 @@ def docx_contract(path, contract_id=None, name=None):
         block = {"kind": "table" if is_table else "paragraph", "text": prefix + text}
         if is_table:
             block["table_rows"] = rows
+            if continued is not None:
+                table_rows(node, continued)
+        elif continued is not None:
+            alternate, _ = continued.label(num_props)
+            if alternate != prefix:
+                block["continued_numbering_text"] = alternate + text
         full_blocks.append(block)
         if sections_ended:
             continue

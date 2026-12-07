@@ -253,7 +253,7 @@ def contract_paths(checks, contract_type):
                 contract = {"id":f"C{i}", "name":name, "source_sha256":item["sha256"],
                             "blocks":run_intake({"legacy_word_path":str(path)})}
             else:
-                contract = sources.docx_contract(path, f"C{i}", name)
+                contract = sources.docx_contract(path, f"C{i}", name, intake=True)
         except MATERIAL_ERRORS as error:
             raise ValueError(f"{name}：{error}") from error
         source_name = str(Path(name).with_suffix(extension))
@@ -570,9 +570,16 @@ def check_embedded_sources(zip_path, incoming, rows, add):
             fields = [item for item in fields if item[2].strip()]
             if fields:
                 clauses = list(dict.fromkeys(clause for _, _, clause in fields))
-                blocks = (run_intake({"legacy_word_path":str(destination)}) if extension == ".doc"
-                          else sources.docx_contract(destination)["blocks"])
-                checks.append({"blocks":blocks, "clauses":clauses, "intake_layout":contract.get("intake_layout")})
+                adjustments = contract.get("intake_layout")
+                new_layout = any(edit["kind"] in {"line-break", "numbering"} for edit in (adjustments or ()))
+                if extension == ".doc":
+                    blocks = run_intake({"legacy_word_path":str(destination)})
+                else:
+                    blocks = sources.docx_contract(destination, intake=True)["blocks"]
+                    recorded = contract.get("blocks") or []
+                    if not new_layout and [block["text"] for block in blocks] != [block["text"] for block in recorded]:
+                        blocks = sources.docx_contract(destination)["blocks"]
+                checks.append({"blocks":blocks, "clauses":clauses, "intake_layout":adjustments})
                 entries.append(fields)
         if checks:
             results = run_intake({"check_clauses":True, "contracts":checks})

@@ -110,30 +110,38 @@ function wordNumberText(number,format) {
   if (format==="decimal" || format==="decimalHalfWidth" || !format) return String(number);
   return "";
 }
-function wordNumbering(definition) {
+function wordNumbering(definition,continueLists=false) {
   const abstracts = new Map(officeChildren(definition,"abstractNum").map(element=>[wordAttr(element,"abstractNumId"),element]));
-  const lists = new Map();
+  const lists = new Map(), continuedCounts = new Map();
   for (const num of officeChildren(definition,"num")) {
-    const abstract = abstracts.get(wordValue(num,"abstractNumId"));
+    const abstractId = wordValue(num,"abstractNumId");
+    const abstract = abstracts.get(abstractId);
+    if (!abstract) continue;
     const levels = new Map(officeChildren(abstract,"lvl").map(level=>[Number(wordAttr(level,"ilvl")),{level}]));
     for (const override of officeChildren(num,"lvlOverride")) {
       const index = Number(wordAttr(override,"ilvl"));
       const level = officeChild(override,"lvl") || levels.get(index)?.level;
       if (level) levels.set(index,{level,start:wordValue(override,"startOverride")});
     }
-    lists.set(wordAttr(num,"numId"),{levels,active:new Map()});
+    if (!continuedCounts.has(abstractId)) continuedCounts.set(abstractId,new Map());
+    lists.set(wordAttr(num,"numId"),{levels,seen:new Set(),
+      active:continueLists ? continuedCounts.get(abstractId) : new Map()});
   }
   return paragraph=>{
     const props = officeChild(officeChild(paragraph,"pPr"),"numPr");
-    const list = lists.get(wordValue(props,"numId"));
+    const id = wordValue(props,"numId");
+    if (!id || id==="0") return "";
+    const list = lists.get(id);
     const index = Number(wordValue(props,"ilvl") || 0);
     const entry = list?.levels.get(index);
     if (!entry) return "";
-    const {levels,active} = list;
+    const {levels,active,seen} = list;
     const start = number=>Number(levels.get(number)?.start ?? wordValue(levels.get(number)?.level,"start") ?? 1);
-    active.set(index,(active.get(index) ?? start(index)-1)+1);
+    if (continueLists && entry.start!=null && !seen.has(index)) active.set(index,start(index));
+    else active.set(index,(active.get(index) ?? start(index)-1)+1);
+    seen.add(index);
     for (const sub of active.keys()) {
-      const restart = wordValue(levels.get(sub).level,"lvlRestart");
+      const restart = wordValue(levels.get(sub)?.level,"lvlRestart");
       if (sub>index && restart!=="0" && index<Number(restart || sub)) active.delete(sub);
     }
     const template = wordValue(entry.level,"lvlText") || "";
@@ -204,6 +212,15 @@ async function readIntakeWord(archive) {
   const definition = archive.has("word/numbering.xml") ? await archive.xml("word/numbering.xml") : null;
   const blocks = body ? wordBodyBlocks(body,wordNumbering(definition)) : [];
   requirePackage(blocks.length,"未找到可读取的 Word 正文。请上传有可选中文字的 .docx。");
+  const listFamilies = officeChildren(definition,"num").map(num=>wordValue(num,"abstractNumId"));
+  if (new Set(listFamilies).size<listFamilies.length) {
+    const continued = wordBodyBlocks(body,wordNumbering(definition,true));
+    for (const [index,block] of blocks.entries()) {
+      if (block.kind==="paragraph" && block.text!==continued[index].text) {
+        block.continued_numbering_text = continued[index].text;
+      }
+    }
+  }
   return blocks;
 }
 
@@ -362,6 +379,46 @@ function intakeLayoutCandidates(blocks) {
   return candidates;
 }
 
+function intakeLineBreakEdit(block,source,cuts) {
+  if (source?.kind!=="paragraph" || !Array.isArray(cuts) || !cuts.length) return null;
+  const {text} = source, parts = [];
+  let start = 0;
+  for (const cut of cuts) {
+    if (!Number.isInteger(cut) || cut<=start || cut>=text.length || text[cut-1]!=="\n") return null;
+    parts.push(text.slice(start,cut));
+    start = cut;
+  }
+  parts.push(text.slice(start));
+  return parts.every(officeCompact) ? {kind:"line-break",block,text,cuts,parts} : null;
+}
+
+function intakeLineBreakCandidates(blocks,clauses,layout) {
+  const boundaries = new Map(), byBlock = new Map();
+  for (const [index,{block,text}] of layout.units.entries()) {
+    if (blocks[block].kind!=="paragraph") continue;
+    let compactOffset = layout.offsets[index], start = 0;
+    for (const match of text.matchAll(/\n+/g)) {
+      const cut = match.index+match[0].length;
+      const length = officeCompact(text.slice(start,cut)).length;
+      compactOffset += length;
+      if (length && cut<text.length) boundaries.set(compactOffset,{block,cut});
+      start = cut;
+    }
+  }
+  for (const needle of clauses.keys()) {
+    const {matches,partial} = findIntakeClause(layout,needle);
+    if (matches.length || partial.length!==1 || layout.text.indexOf(needle)!==layout.text.lastIndexOf(needle)) continue;
+    const cuts = partial[0].filter(offset=>!layout.wholeBoundaries.has(offset)).map(offset=>boundaries.get(offset));
+    if (cuts.some(cut=>!cut)) continue;
+    for (const {block,cut} of cuts) {
+      if (!byBlock.has(block)) byBlock.set(block,new Set());
+      byBlock.get(block).add(cut);
+    }
+  }
+  return new Map([...byBlock].map(([block,cuts])=>[block,intakeLineBreakEdit(block,blocks[block],[...cuts].sort((a,b)=>a-b))])
+    .filter(([,edit])=>edit));
+}
+
 function projectIntakeLayout(blocks,edits) {
   const projected = [], origins = [];
   for (const [index,block] of blocks.entries()) {
@@ -378,8 +435,13 @@ function intakeAdjustedLayout(blocks,approved=[]) {
   requirePackage(Array.isArray(approved),"切片排版校正记录无效。");
   if (!approved.length) return intakeWordLayout(blocks);
   const candidates = intakeLayoutCandidates(blocks), edits = new Map();
-  for (const {kind,block,text} of approved) {
-    const edit = candidates.get(block);
+  for (const {kind,block,text,cuts,replacement} of approved) {
+    const source = blocks[block];
+    let edit = candidates.get(block);
+    if (kind==="line-break") edit = intakeLineBreakEdit(block,source,cuts);
+    if (kind==="numbering" && source?.continued_numbering_text && source.continued_numbering_text===replacement) {
+      edit = {kind,block,text:source.text,parts:[source.continued_numbering_text]};
+    }
     requirePackage(edit?.kind===kind && officeCompact(edit.text)===officeCompact(text) && !edits.has(block),
       "已确认的切片排版校正与随包 Word 不一致。");
     edits.set(block,edit);
@@ -389,18 +451,33 @@ function intakeAdjustedLayout(blocks,approved=[]) {
 
 function intakeLayoutChangeLabel({kind,block,lastBlock=block}) {
   const location = block===lastBlock ? String(block+1) : (block+1)+"–"+(lastBlock+1);
-  return (kind==="split" ? "标题另起一段" : "定位时略过页眉或页码")+" · Word 正文第 "+location+" 个内容块";
+  const labels = {split:"标题另起一段",skip:"定位时略过页眉或页码",
+    "line-break":"按段内换行补切片边界",numbering:"按 Word 列表续接自动编号"};
+  return labels[kind]+" · Word 正文第 "+location+" 个内容块";
 }
 
 function intakeLayoutChecks(repairs) {
   return repairs.flatMap(({name,changes})=>changes.map(change=>({
     check:"已确认的切片排版校正",blocking:false,
-    message:[name,intakeLayoutChangeLabel(change),intakeRowsLabel(change.rowIds),change.text].join("\n")
+    message:[name,intakeLayoutChangeLabel(change),intakeRowsLabel(change.rowIds),change.text,
+      ...(change.kind==="numbering" ? change.parts : [])].join("\n")
   })));
 }
 
 function suggestIntakeLayout(blocks,clauses,original) {
   const candidates = intakeLayoutCandidates(blocks);
+  for (const [block,edit] of intakeLineBreakCandidates(blocks,clauses,original)) candidates.set(block,edit);
+  const boundaryRepair = verifiedIntakeLayout(blocks,clauses,original,candidates);
+  if (boundaryRepair) return boundaryRepair;
+  for (const [block,source] of blocks.entries()) {
+    if (!candidates.has(block) && source.continued_numbering_text) {
+      candidates.set(block,{kind:"numbering",block,text:source.text,parts:[source.continued_numbering_text]});
+    }
+  }
+  return verifiedIntakeLayout(blocks,clauses,original,candidates);
+}
+
+function verifiedIntakeLayout(blocks,clauses,original,candidates) {
   if (!candidates.size) return null;
   const {layout,origins} = projectIntakeLayout(blocks,candidates);
   const unitBlock = index=>layout.units[index]?.block;
@@ -419,6 +496,9 @@ function suggestIntakeLayout(blocks,clauses,original) {
     if (trial.matches.length!==1 || layout.text.indexOf(needle)!==layout.text.lastIndexOf(needle)) continue;
     const [[start,end]] = trial.matches;
     const first = originalBlock(start), last = originalBlock(end-1);
+    for (let block=first;block<=last;block++) {
+      if (candidates.get(block)?.kind==="numbering") record(block,"inside",rowIds);
+    }
     if (!raw.partial.length) {
       for (const [block,edit] of candidates) {
         if (edit.kind==="skip" && first<block && block<last) record(block,"inside",rowIds);
@@ -428,9 +508,9 @@ function suggestIntakeLayout(blocks,clauses,original) {
       const rawBlock = offset=>original.units[original.offsets.findIndex(next=>next>offset)-1]?.block;
       if (rawBlock(from)!==first || rawBlock(to-1)!==last) continue;
       if (first===originalBlock(start-1) && unitBlock(start)!==unitBlock(start-1) &&
-          candidates.get(first)?.kind==="split") record(first,"after",rowIds);
+          ["split","line-break"].includes(candidates.get(first)?.kind)) record(first,"after",rowIds);
       if (last===originalBlock(end) && unitBlock(end-1)!==unitBlock(end) &&
-          candidates.get(last)?.kind==="split") record(last,"before",rowIds);
+          ["split","line-break"].includes(candidates.get(last)?.kind)) record(last,"before",rowIds);
     }
   }
   const edits = new Map(), approved = [], changes = [];
@@ -438,9 +518,9 @@ function suggestIntakeLayout(blocks,clauses,original) {
     const edit = candidates.get(block);
     if (edit.kind==="split" && used.sides.size!==2) continue;
     edits.set(block,edit);
-    const {kind,text,parts} = edit;
+    const {kind,text,parts,cuts} = edit;
     const rowIds = [...used.rows].sort((a,b)=>Number(a.slice(4))-Number(b.slice(4)));
-    approved.push({kind,block,text});
+    approved.push({kind,block,text,...(cuts ? {cuts} : {}),...(kind==="numbering" ? {replacement:parts[0]} : {})});
     changes.push({kind,block,lastBlock:block,text,parts,rowIds});
   }
   if (!edits.size) return null;
@@ -558,7 +638,10 @@ function locateIntakeContracts(contracts,rows,allowLayoutAdjustment=false) {
   }));
   requirePackage(!issues.length,"条款切片核对发现 "+issues.length+" 处问题。\n"+issues.join("\n"));
   for (const contract of contracts) {
-    for (const block of contract.blocks) delete block.table_rows;
+    for (const block of contract.blocks) {
+      delete block.table_rows;
+      delete block.continued_numbering_text;
+    }
   }
   for (const row of rows) {
     if (row.scope==="slice") row.section_id = sections.get(row.contract_id).get(row.fields["条款原文"]);
